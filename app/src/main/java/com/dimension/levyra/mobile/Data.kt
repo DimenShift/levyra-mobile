@@ -11,7 +11,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 
-// Levyra mobile 1.0.0 — usa a mesma ponte (levyra-ponte) e a mesma
+// Levyra mobile 1.1.0 — usa a mesma ponte (levyra-ponte) e a mesma
 // conta Dimension (Supabase levyra_sync) das TVs, entao favoritos,
 // historico, perfis e login do YouTube sincronizam entre aparelhos.
 
@@ -249,12 +249,93 @@ object Api {
     }
     fun streamUrl(id: String) = "$BRIDGE/stream?id=" + enc(id)
 
-    suspend fun downloadTo(s: Song, dest: File, onProgress: (Int) -> Unit) =
+    // Resolucao DIRETA do aparelho (IP residencial, igual a TV webOS):
+    // a ponte roda em datacenter e o YouTube recusa ~metade das vezes
+    // (LOGIN_REQUIRED/UNPLAYABLE -> 502). Direto do POCO nao tem
+    // bot-check. VISIONOS sequencial reaproveitando visitorData.
+    private const val YT_KEY = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"
+    suspend fun resolveDirect(store: Store, id: String): String? =
         withContext(Dispatchers.IO) {
-            val c = URL(streamUrl(s.id)).openConnection() as HttpURLConnection
-            c.connectTimeout = 20000; c.readTimeout = 60000
-            c.setRequestProperty("User-Agent", "LevyraMobile/1.0")
-            if (c.responseCode !in 200..299) throw Exception("download falhou (${c.responseCode})")
+            var visitor = store.getString("levyraVisitor")
+            for (round in 0 until 4) {
+                try {
+                    val client = JSONObject()
+                        .put("clientName", "VISIONOS").put("clientVersion", "0.1")
+                        .put("deviceMake", "Apple").put("deviceModel", "RealityDevice14,1")
+                        .put("osName", "visionOS").put("osVersion", "1.3.21O771")
+                        .put("hl", "pt").put("gl", "BR")
+                    if (visitor.isNotEmpty()) client.put("visitorData", visitor)
+                    val body = JSONObject()
+                        .put("context", JSONObject().put("client", client))
+                        .put("videoId", id).put("racyCheckOk", true)
+                        .put("contentCheckOk", true)
+                    val c = URL("https://www.youtube.com/youtubei/v1/player?key=" +
+                        YT_KEY + "&prettyPrint=false").openConnection() as HttpURLConnection
+                    c.requestMethod = "POST"; c.doOutput = true
+                    c.connectTimeout = 15000; c.readTimeout = 20000
+                    c.setRequestProperty("Content-Type", "application/json")
+                    c.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                    if (c.responseCode !in 200..299) continue
+                    val d = JSONObject(c.inputStream.bufferedReader().readText())
+                    val vd = d.optJSONObject("responseContext")?.optString("visitorData") ?: ""
+                    if (vd.isNotEmpty() && vd != visitor) {
+                        visitor = vd; store.putString("levyraVisitor", vd)
+                    }
+                    val status = d.optJSONObject("playabilityStatus")?.optString("status")
+                    if (status == "OK") {
+                        val fmts = d.optJSONObject("streamingData")
+                            ?.optJSONArray("adaptiveFormats") ?: JSONArray()
+                        var best: String? = null; var bestScore = -1L
+                        for (i in 0 until fmts.length()) {
+                            val f = fmts.optJSONObject(i) ?: continue
+                            val mime = f.optString("mimeType"); val url = f.optString("url")
+                            if (url.isEmpty() || !mime.startsWith("audio/")) continue
+                            val score = f.optLong("bitrate") +
+                                if (mime.startsWith("audio/mp4")) 1000000L else 0L
+                            if (score > bestScore) { bestScore = score; best = url }
+                        }
+                        if (best != null) return@withContext best
+                    }
+                } catch (e: Exception) { /* proxima rodada */ }
+            }
+            null
+        }
+
+    // Sonda a ponte ate ela responder 2xx (ela falha ~50% por vez;
+    // quando acerta, o cache do worker segura a URL resolvida).
+    suspend fun bridgeReady(id: String, tries: Int = 6): Boolean =
+        withContext(Dispatchers.IO) {
+            repeat(tries) {
+                try {
+                    val c = URL(streamUrl(id)).openConnection() as HttpURLConnection
+                    c.connectTimeout = 15000; c.readTimeout = 20000
+                    c.setRequestProperty("Range", "bytes=0-1023")
+                    val code = c.responseCode
+                    try { c.inputStream?.close() } catch (e: Exception) {}
+                    c.disconnect()
+                    if (code in 200..299) return@withContext true
+                } catch (e: Exception) { /* tenta de novo */ }
+            }
+            false
+        }
+
+    suspend fun downloadTo(store: Store, s: Song, dest: File, onProgress: (Int) -> Unit) =
+        withContext(Dispatchers.IO) {
+            // direto do aparelho primeiro; ponte como reserva (com retry,
+            // ela responde 502 em ~metade das tentativas)
+            var c: HttpURLConnection? = null
+            val direct = resolveDirect(store, s.id)
+            val urls = listOfNotNull(direct) + List(6) { streamUrl(s.id) }
+            for (u in urls) {
+                try {
+                    val conn = URL(u).openConnection() as HttpURLConnection
+                    conn.connectTimeout = 20000; conn.readTimeout = 60000
+                    conn.setRequestProperty("User-Agent", "LevyraMobile/1.1")
+                    if (conn.responseCode in 200..299) { c = conn; break }
+                    conn.disconnect()
+                } catch (e: Exception) { /* proxima */ }
+            }
+            if (c == null) throw Exception("download falhou (sem stream)")
             val total = c.contentLengthLong
             val tmp = File(dest.parentFile, dest.name + ".part")
             c.inputStream.use { input ->

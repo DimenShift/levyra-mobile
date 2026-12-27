@@ -61,6 +61,8 @@ object PlayerController {
     var error by mutableStateOf<String?>(null)
     var radioMode by mutableStateOf(false)
         private set
+    private var retries = 0
+    private var playSeq = 0
 
     val current: Song? get() = queue.getOrNull(index)
 
@@ -83,10 +85,21 @@ object PlayerController {
                 if (state == Player.STATE_ENDED) onEnded()
             }
             override fun onPlayerError(e: androidx.media3.common.PlaybackException) {
-                error = "Nao consegui tocar essa. Tentando a proxima…"
-                scope.launch {
-                    kotlinx.coroutines.delay(600)
-                    if (index + 1 < queue.size) next() else playing = false
+                // A ponte falha ~50% das vezes (502): tenta de novo a MESMA
+                // musica (direto <-> ponte) antes de desistir e pular.
+                if (retries < 5 && current != null) {
+                    retries++
+                    error = "Tentando de novo… (" + retries + ")"
+                    scope.launch {
+                        kotlinx.coroutines.delay(500)
+                        startCurrent(forceResolve = true)
+                    }
+                } else {
+                    error = "Nao consegui tocar essa. Tentando a proxima…"
+                    scope.launch {
+                        kotlinx.coroutines.delay(600)
+                        if (index + 1 < queue.size) next() else playing = false
+                    }
                 }
             }
         })
@@ -95,10 +108,10 @@ object PlayerController {
     }
     fun reset() { player = null; playing = false; buffering = false }
 
-    private fun mediaItem(s: Song): MediaItem {
+    private fun mediaItem(s: Song, url: String? = null): MediaItem {
         val local = store.downloadFile(s.id)
         val uri = if (store.isDownloaded(s.id)) android.net.Uri.fromFile(local)
-            else android.net.Uri.parse(Api.streamUrl(s.id))
+            else android.net.Uri.parse(url ?: Api.streamUrl(s.id))
         return MediaItem.Builder()
             .setUri(uri)
             .setMediaId(s.id)
@@ -117,18 +130,35 @@ object PlayerController {
             app.startService(Intent(app, PlaybackService::class.java))
         } catch (e: Exception) { /* segue sem servico */ }
         queue = list; index = start.coerceIn(0, list.size - 1); radioMode = radio
+        retries = 0
         startCurrent()
     }
 
-    private fun startCurrent() {
+    private fun startCurrent(forceResolve: Boolean = false) {
         val s = current ?: return
         val p = player ?: return
         error = null
-        p.setMediaItem(mediaItem(s))
-        p.prepare()
-        p.play()
+        val seq = ++playSeq
         store.addHistory(s)
         if (radioMode && index >= queue.size - 2) extendRadio(s)
+        if (store.isDownloaded(s.id)) {
+            p.setMediaItem(mediaItem(s)); p.prepare(); p.play(); return
+        }
+        // Resolve direto do aparelho (IP residencial) antes de tocar;
+        // se nao der, sonda a ponte ate ela acertar (502 ~50% das vezes).
+        buffering = true
+        scope.launch {
+            var url: String? = null
+            try { url = Api.resolveDirect(store, s.id) } catch (e: Exception) {}
+            if (url == null) {
+                try { Api.bridgeReady(s.id) } catch (e: Exception) {}
+                url = Api.streamUrl(s.id)
+            }
+            if (seq != playSeq || current?.id != s.id) return@launch
+            p.setMediaItem(mediaItem(s, url))
+            p.prepare()
+            p.play()
+        }
     }
 
     private fun extendRadio(seed: Song) {
@@ -141,6 +171,7 @@ object PlayerController {
     }
 
     private fun onEnded() {
+        retries = 0
         when {
             repeat == 2 -> startCurrent()
             index + 1 < queue.size -> { index++; startCurrent() }
@@ -155,6 +186,7 @@ object PlayerController {
         if (p.isPlaying) p.pause() else p.play()
     }
     fun next() {
+        retries = 0
         if (queue.isEmpty()) return
         index = if (shuffle && queue.size > 1) {
             var n = index; while (n == index) n = queue.indices.random(); n
@@ -162,11 +194,13 @@ object PlayerController {
         startCurrent()
     }
     fun prev() {
+        retries = 0
         val p = player ?: return
         if (p.currentPosition > 4000) { p.seekTo(0); return }
         if (index > 0) { index--; startCurrent() } else p.seekTo(0)
     }
     fun jumpTo(i: Int) {
+        retries = 0
         if (i in queue.indices) { index = i; startCurrent() }
     }
     fun addToQueue(s: Song) {

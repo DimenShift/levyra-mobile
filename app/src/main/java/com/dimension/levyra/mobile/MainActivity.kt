@@ -236,7 +236,7 @@ fun SongRow(store: Store, s: Song, onPlay: () -> Unit, say: (String) -> Unit,
                         onClick = { menu = false; scope.launch {
                             say("Baixando…")
                             try {
-                                Api.downloadTo(s, store.downloadFile(s.id)) {}
+                                Api.downloadTo(store, s, store.downloadFile(s.id)) {}
                                 store.addDownloadMeta(s); say("Baixada, ja da pra ouvir offline")
                             } catch (e: Exception) { say(e.message ?: "download falhou") }
                         } })
@@ -1226,7 +1226,7 @@ fun PlayerScreen(store: Store, onClose: () -> Unit, say: (String) -> Unit) {
                     IconButton(onClick = { scope.launch {
                         downloading = 0
                         try {
-                            Api.downloadTo(s, store.downloadFile(s.id)) { downloading = it }
+                            Api.downloadTo(store, s, store.downloadFile(s.id)) { downloading = it }
                             store.addDownloadMeta(s); say("Baixada pra ouvir offline")
                         } catch (e: Exception) { say(e.message ?: "download falhou") }
                         downloading = null
