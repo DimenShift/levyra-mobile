@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- nota musical + brilho, desenhado -->
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M66,26 L66,62.5 C64.2,60.8 61.6,59.8 58.5,59.8 C52.2,59.8 47,64.2 47,69.7 C47,75.2 52.2,79.6 58.5,79.6 C64.8,79.6 70,75.2 70,69.7 L70,34.5 L84,38.5 L84,28 Z"/>
+    <path android:fillColor="#4ADE80"
+        android:pathData="M36,30 L38.2,36.8 L45,39 L38.2,41.2 L36,48 L33.8,41.2 L27,39 L33.8,36.8 Z"/>
+</vector>
