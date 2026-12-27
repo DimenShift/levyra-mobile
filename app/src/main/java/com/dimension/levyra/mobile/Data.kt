@@ -664,3 +664,137 @@ object Dimension {
         return "sincronizado com a conta Dimension"
     }
 }
+
+// ---- Canvas de verdade (video curto em loop, sem som) ----
+// Ordem das fontes, do nosso jeito: 1) motion artwork da Apple Music
+// (editorialVideo do album), 2) catalogo comunitario de canvas
+// (videos canvaz.scdn.co do Spotify, lista publica), 3) manifesto
+// comunitario Vivi. Sem nada: o player usa a arte animada gerada.
+object CanvasResolver {
+    private var appleToken: String? = null
+    private var catalog: JSONArray? = null
+    private var vivi: JSONArray? = null
+    private val cache = mutableMapOf<String, String?>()
+
+    private fun norm(s: String): String =
+        java.text.Normalizer.normalize(s.lowercase(), java.text.Normalizer.Form.NFD)
+            .replace(Regex("[^a-z0-9 ]"), " ")
+            .replace(Regex("\\s+"), " ").trim()
+
+    private fun cleanTitle(s: String): String = norm(
+        s.replace(Regex("\\(.*?\\)|\\[.*?]"), " ")
+            .substringBefore(" - "))
+
+    private fun matches(song: Song, title: String, artist: String): Boolean {
+        val t = cleanTitle(song.title); val ct = cleanTitle(title)
+        if (t.isEmpty() || ct.isEmpty()) return false
+        val titleOk = t == ct || t.contains(ct) || ct.contains(t)
+        val a = norm(song.artist); val ca = norm(artist)
+        val artistOk = a.isEmpty() || ca.isEmpty() ||
+            a.split(" ").any { it.length > 2 && ca.contains(it) } ||
+            ca.split(" ").any { it.length > 2 && a.contains(it) }
+        return titleOk && artistOk
+    }
+
+    private suspend fun getText(url: String, headers: Map<String, String> = emptyMap()): String =
+        withContext(Dispatchers.IO) {
+            val c = URL(url).openConnection() as HttpURLConnection
+            c.connectTimeout = 12000; c.readTimeout = 20000
+            c.setRequestProperty("User-Agent", "Mozilla/5.0")
+            headers.forEach { (k, v) -> c.setRequestProperty(k, v) }
+            if (c.responseCode !in 200..299) throw Exception("http " + c.responseCode)
+            c.inputStream.bufferedReader().readText()
+        }
+
+    private suspend fun appleToken(): String? {
+        appleToken?.let { return it }
+        return try {
+            val html = getText("https://music.apple.com/br/browse")
+            val jsPath = Regex("src=\"(/assets/index[^\"]+\\.js)\"")
+                .find(html)?.groupValues?.get(1) ?: return null
+            val js = getText("https://music.apple.com" + jsPath)
+            val token = Regex("eyJ[A-Za-z0-9_-]+\\.eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+")
+                .find(js)?.value
+            appleToken = token
+            token
+        } catch (e: Exception) { null }
+    }
+
+    private suspend fun fromApple(song: Song): String? {
+        return try {
+            val term = enc(song.artist + " " + song.title)
+            val search = JSONObject(getText(
+                "https://itunes.apple.com/search?term=$term&media=music" +
+                    "&entity=song&country=BR&limit=8"))
+            val results = search.optJSONArray("results") ?: return null
+            var collectionId = 0L
+            for (i in 0 until results.length()) {
+                val r = results.optJSONObject(i) ?: continue
+                if (matches(song, r.optString("trackName"),
+                        r.optString("artistName"))) {
+                    collectionId = r.optLong("collectionId"); break
+                }
+            }
+            if (collectionId == 0L) return null
+            val token = appleToken() ?: return null
+            val album = JSONObject(getText(
+                "https://amp-api.music.apple.com/v1/catalog/br/albums/" +
+                    collectionId + "?extend=editorialVideo",
+                mapOf("Authorization" to "Bearer " + token,
+                    "Origin" to "https://music.apple.com")))
+            val attrs = album.optJSONArray("data")?.optJSONObject(0)
+                ?.optJSONObject("attributes") ?: return null
+            val ev = attrs.optJSONObject("editorialVideo") ?: return null
+            val tall = ev.optJSONObject("motionDetailTall")?.optString("video")
+            val square = ev.optJSONObject("motionDetailSquare")?.optString("video")
+            (tall?.ifEmpty { null } ?: square?.ifEmpty { null })
+        } catch (e: Exception) { null }
+    }
+
+    private suspend fun fromCatalog(song: Song): String? {
+        return try {
+            if (catalog == null) {
+                val d = JSONObject(getText(
+                    "https://raw.githubusercontent.com/LUC4N3X/Levyra-deepsound" +
+                        "/canvas-data/catalog/community-canvas.json"))
+                catalog = d.optJSONArray("items")
+            }
+            val items = catalog ?: return null
+            for (i in 0 until items.length()) {
+                val it = items.optJSONObject(i) ?: continue
+                val url = it.optString("url")
+                if (url.startsWith("https://canvaz.scdn.co/") &&
+                    matches(song, it.optString("song"), it.optString("artist")))
+                    return url
+            }
+            null
+        } catch (e: Exception) { null }
+    }
+
+    private suspend fun fromVivi(song: Song): String? {
+        return try {
+            if (vivi == null) {
+                val d = JSONObject(getText(
+                    "https://vivimusicanvas.mkmdevilmi.workers.dev/canvas.json"))
+                vivi = d.optJSONArray("items")
+            }
+            val items = vivi ?: return null
+            for (i in 0 until items.length()) {
+                val it = items.optJSONObject(i) ?: continue
+                val url = it.optString("url")
+                if (url.startsWith("https://") &&
+                    matches(song, it.optString("song"), it.optString("artist")))
+                    return url
+            }
+            null
+        } catch (e: Exception) { null }
+    }
+
+    suspend fun resolve(song: Song): String? {
+        val key = norm(song.artist) + "|" + cleanTitle(song.title)
+        if (cache.containsKey(key)) return cache[key]
+        val url = fromApple(song) ?: fromCatalog(song) ?: fromVivi(song)
+        cache[key] = url
+        return url
+    }
+}

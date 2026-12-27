@@ -1126,6 +1126,14 @@ fun AccountScreen(store: Store, onProfileChange: () -> Unit, say: (String) -> Un
             color = Card) {
             var canvasOn by remember { mutableStateOf(store.canvasEnabled()) }
     var showVideo by remember { mutableStateOf(false) }
+    var canvasUrl by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(s?.id, canvasOn) {
+        canvasUrl = null
+        if (canvasOn && s != null) {
+            canvasUrl = try { CanvasResolver.resolve(s) }
+                catch (e: Exception) { null }
+        }
+    }
             Row(Modifier.padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Filled.AutoAwesome, null, tint = Violet)
                 Spacer(Modifier.width(12.dp))
@@ -1239,9 +1247,9 @@ fun CanvasArt(song: Song, playing: Boolean, dimmed: Boolean) {
         tween(450), label = "canvas-dim")
     val transition = rememberInfiniteTransition(label = "canvas")
     val phase by transition.animateFloat(0f, 1f,
-        infiniteRepeatable(tween(14000, easing = LinearEasing)), label = "phase")
+        infiniteRepeatable(tween(8000, easing = LinearEasing)), label = "phase")
     val breathe by transition.animateFloat(0f, 1f,
-        infiniteRepeatable(tween(5200, easing = FastOutSlowInEasing),
+        infiniteRepeatable(tween(3200, easing = FastOutSlowInEasing),
             RepeatMode.Reverse), label = "breathe")
     val palette = when (style) {
         0 -> listOf(Violet, Green, Color(0xFFEC4899))
@@ -1252,12 +1260,12 @@ fun CanvasArt(song: Song, playing: Boolean, dimmed: Boolean) {
         if (song.thumb.isNotEmpty()) {
             AsyncImage(song.thumb.replace("w120-h120", "w544-h544"), null,
                 Modifier.fillMaxSize().graphicsLayer {
-                    val zoom = 1.10f + breathe * 0.16f * energy
+                    val zoom = 1.18f + breathe * 0.30f * energy
                     scaleX = zoom; scaleY = zoom
-                    translationX = sin(phase * 2 * PI).toFloat() * 36f * energy
-                    translationY = cos(phase * 2 * PI).toFloat() * 26f * energy
-                    rotationZ = sin(phase * 2 * PI).toFloat() * 1.6f * energy
-                    alpha = 0.42f * dim
+                    translationX = sin(phase * 2 * PI).toFloat() * 90f * energy
+                    translationY = cos(phase * 2 * PI).toFloat() * 64f * energy
+                    rotationZ = sin(phase * 2 * PI).toFloat() * 4f * energy
+                    alpha = 0.62f * dim
                 }, contentScale = ContentScale.Crop)
         }
         Canvas(Modifier.fillMaxSize()) {
@@ -1265,51 +1273,51 @@ fun CanvasArt(song: Song, playing: Boolean, dimmed: Boolean) {
             // aurora: manchas de cor vagando
             palette.forEachIndexed { i, color ->
                 val cx = w * (0.22f + 0.28f * i) +
-                    sin((phase + i * 0.33f) * 2 * PI).toFloat() * w * 0.10f * energy
+                    sin((phase + i * 0.33f) * 2 * PI).toFloat() * w * 0.20f * energy
                 val cy = h * (0.20f + 0.16f * i) +
-                    cos((phase * 0.8f + i * 0.4f) * 2 * PI).toFloat() * h * 0.07f * energy
-                val r = w * (0.42f + breathe * 0.08f)
+                    cos((phase * 0.8f + i * 0.4f) * 2 * PI).toFloat() * h * 0.14f * energy
+                val r = w * (0.55f + breathe * 0.16f)
                 drawCircle(
                     brush = Brush.radialGradient(
-                        listOf(color.copy(alpha = 0.30f * dim * energy),
+                        listOf(color.copy(alpha = 0.50f * dim * energy),
                             Color.Transparent),
                         center = Offset(cx, cy), radius = r),
                     radius = r, center = Offset(cx, cy))
             }
             // aneis pulsando do centro
             for (ring in 0..2) {
-                val p = (phase * 2f + ring / 3f) % 1f
+                val p = (phase * 3f + ring / 3f) % 1f
                 drawCircle(
-                    color = palette[ring].copy(alpha = (1f - p) * 0.22f * dim * energy),
+                    color = palette[ring].copy(alpha = (1f - p) * 0.40f * dim * energy),
                     radius = w * (0.16f + p * 0.42f),
                     center = Offset(w / 2f, h * 0.38f),
-                    style = Stroke(width = 2.5f))
+                    style = Stroke(width = 5f))
             }
             // particulas subindo (posicoes fixas por musica)
             val seed = song.id.hashCode()
-            for (i in 0 until 42) {
+            for (i in 0 until 80) {
                 val rnd = ((seed * 31 + i * 2654435761L) % 1000).toFloat() / 1000f
                 val rnd2 = ((seed * 17 + i * 40503L) % 1000).toFloat() / 1000f
                 val x = (rnd * 1.7f % 1f) * w +
-                    sin((phase * 3f + i) * 2 * PI).toFloat() * 14f * energy
-                val y = h - ((phase * (0.25f + rnd2 * 0.5f) + rnd) % 1f) * h
+                    sin((phase * 4f + i) * 2 * PI).toFloat() * 30f * energy
+                val y = h - ((phase * (0.6f + rnd2 * 0.9f) + rnd) % 1f) * h
                 val tw = 0.35f + 0.65f *
                     (0.5f + 0.5f * sin((phase * 6f + i * 1.7f) * 2 * PI).toFloat())
                 drawCircle(
-                    color = Color.White.copy(alpha = 0.5f * tw * dim * energy),
-                    radius = 1.6f + rnd2 * 2.6f, center = Offset(x, y))
+                    color = Color.White.copy(alpha = 0.85f * tw * dim * energy),
+                    radius = 2.4f + rnd2 * 4.4f, center = Offset(x, y))
             }
             // visualizador embaixo
             val bars = 28
             val barW = w / (bars * 1.7f)
             for (i in 0 until bars) {
                 val v = 0.18f + 0.82f * energy *
-                    (0.5f + 0.5f * sin((phase * 9f + i * 0.85f) * 2 * PI).toFloat()) *
+                    (0.5f + 0.5f * sin((phase * 14f + i * 0.85f) * 2 * PI).toFloat()) *
                     (0.55f + 0.45f * sin((phase * 4f + i * 0.31f) * 2 * PI).toFloat())
-                val bh = h * 0.16f * v
+                val bh = h * 0.24f * v
                 val x = w * 0.06f + i * (w * 0.88f / bars)
                 drawRoundRect(
-                    color = palette[i % palette.size].copy(alpha = 0.34f * dim),
+                    color = palette[i % palette.size].copy(alpha = 0.60f * dim),
                     topLeft = Offset(x, h - bh),
                     size = androidx.compose.ui.geometry.Size(barW, bh),
                     cornerRadius = androidx.compose.ui.geometry.CornerRadius(barW / 2f))
@@ -1317,8 +1325,42 @@ fun CanvasArt(song: Song, playing: Boolean, dimmed: Boolean) {
         }
         Box(Modifier.fillMaxSize().background(
             Brush.verticalGradient(listOf(
-                Color.Black.copy(alpha = 0.18f), Color.Transparent,
-                Bg.copy(alpha = 0.72f), Bg))))
+                Color.Black.copy(alpha = 0.08f), Color.Transparent,
+                Bg.copy(alpha = 0.45f), Bg.copy(alpha = 0.85f)))))
+    }
+}
+
+// Canvas de verdade: video curto mudo em loop atras dos controles.
+@Composable
+fun CanvasVideo(url: String, playing: Boolean, dimmed: Boolean) {
+    val ctx = LocalContext.current
+    val player = remember(url) {
+        ExoPlayer.Builder(ctx).build().apply {
+            volume = 0f
+            repeatMode = Player.REPEAT_MODE_ALL
+            setMediaItem(MediaItem.fromUri(url))
+            prepare()
+            playWhenReady = true
+        }
+    }
+    DisposableEffect(url) { onDispose { player.release() } }
+    LaunchedEffect(playing) { player.playWhenReady = playing }
+    Box(Modifier.fillMaxSize()) {
+        AndroidView(factory = { c ->
+            PlayerView(c).apply {
+                this.player = player
+                useController = false
+                resizeMode = androidx.media3.ui.AspectRatioFrameLayout
+                    .RESIZE_MODE_ZOOM
+                setShutterBackgroundColor(android.graphics.Color.TRANSPARENT)
+            }
+        }, modifier = Modifier.fillMaxSize().graphicsLayer {
+            alpha = if (dimmed) 0.35f else 0.85f
+        })
+        Box(Modifier.fillMaxSize().background(
+            Brush.verticalGradient(listOf(
+                Color.Black.copy(alpha = 0.25f), Color.Transparent,
+                Bg.copy(alpha = 0.55f), Bg.copy(alpha = 0.9f)))))
     }
 }
 
@@ -1390,12 +1432,12 @@ fun PlayerScreen(store: Store, onClose: () -> Unit, say: (String) -> Unit) {
     var dur by remember { mutableStateOf(0L) }
     var showLyrics by remember { mutableStateOf(false) }
     var showQueue by remember { mutableStateOf(false) }
-    var showVideo by remember { mutableStateOf(false) }
     var lyrics by remember { mutableStateOf<List<LyricLine>>(emptyList()) }
     var lyricsLoading by remember { mutableStateOf(false) }
     var favTick by remember { mutableStateOf(0) }
     var downloading by remember { mutableStateOf<Int?>(null) }
     var canvasOn by remember { mutableStateOf(store.canvasEnabled()) }
+    var showVideo by remember { mutableStateOf(false) }
 
     LaunchedEffect(PlayerController.index, PlayerController.queue) {
         lyrics = emptyList()
@@ -1422,7 +1464,13 @@ fun PlayerScreen(store: Store, onClose: () -> Unit, say: (String) -> Unit) {
             AnimatedVisibility(visible = canvasOn,
                 enter = fadeIn(tween(700)) + scaleIn(tween(900), initialScale = 1.06f),
                 exit = fadeOut(tween(450))) {
-                CanvasArt(s, PlayerController.playing, showLyrics || showQueue)
+                if (canvasUrl != null) {
+                    CanvasVideo(canvasUrl!!, PlayerController.playing,
+                        showLyrics || showQueue)
+                } else {
+                    CanvasArt(s, PlayerController.playing,
+                        showLyrics || showQueue)
+                }
             }
         }
         if (s == null) {

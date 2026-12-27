@@ -1,7 +1,21 @@
 package com.dimension.levyra.mobile
 
 import android.app.Application
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.session.CommandButton
+import androidx.media3.session.MediaNotification
+import com.google.common.collect.ImmutableList
+import java.net.URL
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -20,12 +34,136 @@ import kotlinx.coroutines.launch
 
 class LevyraApp : Application()
 
+// Player com comandos de proxima/anterior sempre disponiveis: a fila e
+// gerenciada pelo app (1 item no ExoPlayer), sem isso o sistema (notch/
+// Dynamic Island da Xiaomi, tela de bloqueio) acha que nao ha proxima e
+// pode nem mostrar o cartao de midia.
+@UnstableApi
+class LevyraPlayer(player: ExoPlayer) :
+    androidx.media3.common.ForwardingPlayer(player) {
+    override fun getAvailableCommands(): Player.Commands =
+        super.getAvailableCommands().buildUpon()
+            .add(Player.COMMAND_SEEK_TO_NEXT)
+            .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+            .add(Player.COMMAND_SEEK_TO_PREVIOUS)
+            .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+            .build()
+    override fun seekToNext() = PlayerController.next()
+    override fun seekToNextMediaItem() = PlayerController.next()
+    override fun seekToPrevious() = PlayerController.prev()
+    override fun seekToPreviousMediaItem() = PlayerController.prev()
+}
+
+// Notificacao de midia completa (MediaStyle + token da sessao + capa +
+// acoes), que e o que o HyperOS/MIUI usa pro Music Notch/Dynamic Island.
+@UnstableApi
+class LevyraNotificationProvider(private val service: PlaybackService) :
+    MediaNotification.Provider {
+    private val artwork = mutableMapOf<String, Bitmap>()
+    private val fetching = mutableSetOf<String>()
+
+    override fun createNotification(
+        session: MediaSession,
+        customLayout: ImmutableList<CommandButton>,
+        actionFactory: MediaNotification.ActionFactory,
+        onNotificationChangedCallback: MediaNotification.Provider.Callback
+    ): MediaNotification {
+        val ctx = service
+        ensureChannel(ctx)
+        val player = session.player
+        val meta = player.mediaMetadata
+        val title = meta.title?.toString() ?: "Levyra"
+        val artist = meta.artist?.toString() ?: ""
+        val playing = player.isPlaying
+        val artUri = meta.artworkUri?.toString()
+        val art = artUri?.let { artwork[it] }
+        if (art == null && artUri != null && fetching.add(artUri)) {
+            Thread {
+                try {
+                    val bmp = URL(artUri).openStream().use {
+                        BitmapFactory.decodeStream(it) }
+                    if (bmp != null) {
+                        artwork[artUri] = bmp
+                        onNotificationChangedCallback.onNotificationChanged(
+                            createNotification(session, customLayout,
+                                actionFactory, onNotificationChangedCallback))
+                    }
+                } catch (e: Exception) { /* capa e enfeite */ }
+                fetching.remove(artUri)
+            }.start()
+        }
+        val openApp = PendingIntent.getActivity(ctx, 0,
+            Intent(ctx, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val builder = NotificationCompat.Builder(ctx, CHANNEL)
+            .setSmallIcon(R.drawable.ic_stat_music)
+            .setContentTitle(title)
+            .setContentText(artist)
+            .setSubText("Levyra")
+            .setContentIntent(openApp)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
+            .setOngoing(playing)
+            .setOnlyAlertOnce(true)
+            .setShowWhen(false)
+            .setSilent(true)
+            .addAction(R.drawable.ic_notif_prev, "Anterior",
+                actionFactory.createMediaActionPendingIntent(
+                    session, Player.COMMAND_SEEK_TO_PREVIOUS))
+            .addAction(
+                if (playing) R.drawable.ic_notif_pause
+                else R.drawable.ic_notif_play,
+                if (playing) "Pausar" else "Tocar",
+                actionFactory.createMediaActionPendingIntent(
+                    session, Player.COMMAND_PLAY_PAUSE))
+            .addAction(R.drawable.ic_notif_next, "Proxima",
+                actionFactory.createMediaActionPendingIntent(
+                    session, Player.COMMAND_SEEK_TO_NEXT))
+            .setStyle(androidx.media.app.NotificationCompat.MediaStyle()
+                .setMediaSession(session.sessionCompatToken)
+                .setShowActionsInCompactView(0, 1, 2))
+        if (art != null) builder.setLargeIcon(art)
+        return MediaNotification(NOTIFICATION_ID, builder.build())
+    }
+
+    override fun handleCustomCommand(
+        session: MediaSession, action: String, extras: android.os.Bundle
+    ): Boolean = false
+
+    private fun ensureChannel(ctx: Context) {
+        if (Build.VERSION.SDK_INT < 26) return
+        val nm = ctx.getSystemService(NotificationManager::class.java)
+        if (nm.getNotificationChannel(CHANNEL) == null) {
+            val ch = NotificationChannel(CHANNEL, "Musica tocando",
+                NotificationManager.IMPORTANCE_LOW)
+            ch.description = "Controles da musica do Levyra"
+            ch.setShowBadge(false)
+            ch.lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
+            nm.createNotificationChannel(ch)
+        }
+    }
+
+    companion object {
+        const val CHANNEL = "levyra_playback"
+        const val NOTIFICATION_ID = 1001
+    }
+}
+
+@UnstableApi
 class PlaybackService : MediaSessionService() {
     private var session: MediaSession? = null
     override fun onCreate() {
         super.onCreate()
+        setMediaNotificationProvider(LevyraNotificationProvider(this))
         val player = PlayerController.ensure(this)
-        session = MediaSession.Builder(this, player).build()
+        val openApp = PendingIntent.getActivity(this, 0,
+            Intent(this, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        session = MediaSession.Builder(this, LevyraPlayer(player))
+            .setSessionActivity(openApp)
+            .build()
     }
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
     override fun onTaskRemoved(rootIntent: Intent?) {
@@ -37,7 +175,7 @@ class PlaybackService : MediaSessionService() {
     }
     override fun onDestroy() {
         PlayerController.saveState()
-        session?.run { player.release(); release() }
+        session?.release(); PlayerController.releasePlayer()
         session = null
         PlayerController.reset()
         super.onDestroy()
@@ -49,6 +187,19 @@ object PlayerController {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     lateinit var store: Store
         private set
+    private var appContext: Context? = null
+
+    fun startService() {
+        val ctx = appContext ?: return
+        try {
+            ContextCompat.startForegroundService(
+                ctx, Intent(ctx, PlaybackService::class.java))
+        } catch (e: Exception) { /* segue sem servico */ }
+    }
+    fun releasePlayer() {
+        try { player?.release() } catch (e: Exception) {}
+        player = null
+    }
 
     var queue by mutableStateOf<List<Song>>(emptyList())
         private set
@@ -76,6 +227,7 @@ object PlayerController {
     val current: Song? get() = queue.getOrNull(index)
 
     fun ensure(app: android.content.Context): ExoPlayer {
+        appContext = app.applicationContext
         store = Store(app.applicationContext)
         player?.let { p ->
             if (p.mediaItemCount == 0 && queue.isNotEmpty()) restorePaused()
@@ -193,8 +345,17 @@ object PlayerController {
             .setUri(uri)
             .setMediaId(s.id)
             .setMediaMetadata(MediaMetadata.Builder()
-                .setTitle(s.title).setArtist(s.artist)
-                .setArtworkUri(if (s.thumb.isNotEmpty()) android.net.Uri.parse(s.thumb) else null)
+                .setTitle(s.title)
+                .setDisplayTitle(s.title)
+                .setArtist(s.artist)
+                .setAlbumArtist(s.artist)
+                .setAlbumTitle(s.artist)
+                .setIsPlayable(true)
+                .setIsBrowsable(false)
+                .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
+                .setArtworkUri(if (s.thumb.isNotEmpty())
+                    android.net.Uri.parse(
+                        s.thumb.replace("w120-h120", "w544-h544")) else null)
                 .build())
             .build()
     }
@@ -203,9 +364,7 @@ object PlayerController {
         if (list.isEmpty()) return
         ensure(app)
         // servico em primeiro plano (notificacao + tocar com tela apagada)
-        try {
-            app.startService(Intent(app, PlaybackService::class.java))
-        } catch (e: Exception) { /* segue sem servico */ }
+        startService()
         queue = list; index = start.coerceIn(0, list.size - 1); radioMode = radio
         retries = 0; savedPosition = 0; savedDuration = 0
         startCurrent()
@@ -267,11 +426,12 @@ object PlayerController {
             if (current != null) {
                 retries = 0
                 if (p == null) return
+                startService()
                 startCurrent(resumeMs = savedPosition)
             }
             return
         }
-        if (p.isPlaying) { p.pause(); saveState() } else p.play()
+        if (p.isPlaying) { p.pause(); saveState() } else { startService(); p.play() }
     }
     fun next() {
         retries = 0; savedPosition = 0; savedDuration = 0
