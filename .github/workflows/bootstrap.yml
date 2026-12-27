@@ -1,0 +1,21 @@
+name: Bootstrap unzip
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  unzip:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project
+        run: |
+          set -eux
+          unzip -o levyra-mobile.zip
+          if [ -f .github/workflows/build.yml ]; then mv .github/workflows/build.yml build-workflow.txt; fi
+          rm -f levyra-mobile.zip .github/workflows/bootstrap.yml
+          find . -path ./.git -prune -o -type f -print | sort
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Add Levyra mobile v1.0.0 contents"
+          git push
