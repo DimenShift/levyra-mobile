@@ -1390,6 +1390,7 @@ fun PlayerScreen(store: Store, onClose: () -> Unit, say: (String) -> Unit) {
     var dur by remember { mutableStateOf(0L) }
     var showLyrics by remember { mutableStateOf(false) }
     var showQueue by remember { mutableStateOf(false) }
+    var showVideo by remember { mutableStateOf(false) }
     var lyrics by remember { mutableStateOf<List<LyricLine>>(emptyList()) }
     var lyricsLoading by remember { mutableStateOf(false) }
     var favTick by remember { mutableStateOf(0) }
