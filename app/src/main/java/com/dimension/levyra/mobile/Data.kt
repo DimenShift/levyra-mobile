@@ -11,7 +11,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 
-// Levyra mobile 1.1.0 — usa a mesma ponte (levyra-ponte) e a mesma
+// Levyra mobile 1.2.0 — usa a mesma ponte (levyra-ponte) e a mesma
 // conta Dimension (Supabase levyra_sync) das TVs, entao favoritos,
 // historico, perfis e login do YouTube sincronizam entre aparelhos.
 
@@ -40,6 +40,12 @@ data class LibItem(
 )
 
 data class Profile(val id: String, val name: String, val color: String)
+
+// Clipe da musica (botao de video): url de video + audio separado quando
+// so ha formato adaptativo (junta os dois no player).
+data class VideoSource(val videoUrl: String, val audioUrl: String? = null,
+                       val height: Int = 0)
+
 
 fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
 
@@ -218,6 +224,26 @@ class Store(ctx: Context) {
         downloadFile(id).delete()
         saveSongList("downloadsMeta", songList("downloadsMeta").filter { it.id != id })
     }
+
+    // ---- estado do player (sobrevive a sair/voltar e ao processo morrer) ----
+    fun savePlayback(queue: List<Song>, index: Int, positionMs: Long,
+                     durationMs: Long, shuffle: Boolean, repeat: Int, radio: Boolean) {
+        val arr = JSONArray(); queue.forEach { arr.put(it.toJson()) }
+        putString("playbackState", JSONObject()
+            .put("queue", arr).put("index", index)
+            .put("position", positionMs).put("duration", durationMs)
+            .put("shuffle", shuffle).put("repeat", repeat).put("radio", radio)
+            .toString())
+    }
+    fun loadPlayback(): JSONObject? {
+        val raw = getString("playbackState")
+        return if (raw.isEmpty()) null
+        else try { JSONObject(raw) } catch (e: Exception) { null }
+    }
+
+    // ---- Canvas visual (arte animada local, SEM videoclipe) ----
+    fun canvasEnabled(): Boolean = getString("canvasEnabled", "1") != "0"
+    fun setCanvasEnabled(on: Boolean) = putString("canvasEnabled", if (on) "1" else "0")
 }
 
 object Api {
@@ -296,6 +322,77 @@ object Api {
                         }
                         if (best != null) return@withContext best
                     }
+                } catch (e: Exception) { /* proxima rodada */ }
+            }
+            null
+        }
+
+    // Video (clipe) DIRETO do aparelho, igual ao audio: VISIONOS
+    // sequencial com visitorData. Prefere muxed mp4 (video+audio juntos,
+    // 360-720p); senao adaptativo video/mp4 <=720p + melhor audio/mp4.
+    suspend fun resolveDirectVideo(store: Store, id: String): VideoSource? =
+        withContext(Dispatchers.IO) {
+            var visitor = store.getString("levyraVisitor")
+            for (round in 0 until 4) {
+                try {
+                    val client = JSONObject()
+                        .put("clientName", "VISIONOS").put("clientVersion", "0.1")
+                        .put("deviceMake", "Apple").put("deviceModel", "RealityDevice14,1")
+                        .put("osName", "visionOS").put("osVersion", "1.3.21O771")
+                        .put("hl", "pt").put("gl", "BR")
+                    if (visitor.isNotEmpty()) client.put("visitorData", visitor)
+                    val body = JSONObject()
+                        .put("context", JSONObject().put("client", client))
+                        .put("videoId", id).put("racyCheckOk", true)
+                        .put("contentCheckOk", true)
+                    val c = URL("https://www.youtube.com/youtubei/v1/player?key=" +
+                        YT_KEY + "&prettyPrint=false").openConnection() as HttpURLConnection
+                    c.requestMethod = "POST"; c.doOutput = true
+                    c.connectTimeout = 15000; c.readTimeout = 20000
+                    c.setRequestProperty("Content-Type", "application/json")
+                    c.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                    if (c.responseCode !in 200..299) continue
+                    val d = JSONObject(c.inputStream.bufferedReader().readText())
+                    val vd = d.optJSONObject("responseContext")?.optString("visitorData") ?: ""
+                    if (vd.isNotEmpty() && vd != visitor) {
+                        visitor = vd; store.putString("levyraVisitor", vd)
+                    }
+                    if (d.optJSONObject("playabilityStatus")?.optString("status") != "OK")
+                        continue
+                    val sd = d.optJSONObject("streamingData") ?: continue
+                    // 1) muxed (formats): video+audio num arquivo so
+                    val muxed = sd.optJSONArray("formats") ?: JSONArray()
+                    var bestMuxed: VideoSource? = null
+                    for (i in 0 until muxed.length()) {
+                        val f = muxed.optJSONObject(i) ?: continue
+                        val mime = f.optString("mimeType"); val url = f.optString("url")
+                        val h = f.optInt("height")
+                        if (url.isEmpty() || !mime.startsWith("video/mp4")) continue
+                        if (h in 240..720 &&
+                            (bestMuxed == null || h > bestMuxed.height))
+                            bestMuxed = VideoSource(url, null, h)
+                    }
+                    if (bestMuxed != null) return@withContext bestMuxed
+                    // 2) adaptativo: video/mp4 + audio/mp4 separados
+                    val fmts = sd.optJSONArray("adaptiveFormats") ?: JSONArray()
+                    var bestVideo: VideoSource? = null
+                    var bestAudio: String? = null; var bestAudioBr = -1L
+                    for (i in 0 until fmts.length()) {
+                        val f = fmts.optJSONObject(i) ?: continue
+                        val mime = f.optString("mimeType"); val url = f.optString("url")
+                        if (url.isEmpty()) continue
+                        if (mime.startsWith("video/mp4")) {
+                            val h = f.optInt("height")
+                            if (h in 240..720 &&
+                                (bestVideo == null || h > bestVideo.height))
+                                bestVideo = VideoSource(url, null, h)
+                        } else if (mime.startsWith("audio/mp4")) {
+                            val br = f.optLong("bitrate")
+                            if (br > bestAudioBr) { bestAudioBr = br; bestAudio = url }
+                        }
+                    }
+                    if (bestVideo != null && bestAudio != null)
+                        return@withContext bestVideo.copy(audioUrl = bestAudio)
                 } catch (e: Exception) { /* proxima rodada */ }
             }
             null

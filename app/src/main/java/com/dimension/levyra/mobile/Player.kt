@@ -29,10 +29,14 @@ class PlaybackService : MediaSessionService() {
     }
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
     override fun onTaskRemoved(rootIntent: Intent?) {
+        // Pausado NAO e fim: fila/posicao ficam (bug: sair e voltar zerava).
+        PlayerController.saveState()
         val player = session?.player
-        if (player == null || !player.playWhenReady || player.mediaItemCount == 0) stopSelf()
+        if (player == null || player.mediaItemCount == 0 &&
+            PlayerController.queue.isEmpty()) stopSelf()
     }
     override fun onDestroy() {
+        PlayerController.saveState()
         session?.run { player.release(); release() }
         session = null
         PlayerController.reset()
@@ -63,12 +67,20 @@ object PlayerController {
         private set
     private var retries = 0
     private var playSeq = 0
+    var savedPosition by mutableStateOf(0L)
+        private set
+    var savedDuration by mutableStateOf(0L)
+        private set
+    private var saverStarted = false
 
     val current: Song? get() = queue.getOrNull(index)
 
     fun ensure(app: android.content.Context): ExoPlayer {
         store = Store(app.applicationContext)
-        player?.let { return it }
+        player?.let { p ->
+            if (p.mediaItemCount == 0 && queue.isNotEmpty()) restorePaused()
+            return p
+        }
         val p = ExoPlayer.Builder(app.applicationContext)
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -79,7 +91,9 @@ object PlayerController {
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
         p.addListener(object : Player.Listener {
-            override fun onIsPlayingChanged(isPlaying: Boolean) { playing = isPlaying }
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                playing = isPlaying; saveState()
+            }
             override fun onPlaybackStateChanged(state: Int) {
                 buffering = state == Player.STATE_BUFFERING
                 if (state == Player.STATE_ENDED) onEnded()
@@ -104,9 +118,72 @@ object PlayerController {
             }
         })
         player = p
+        restoreFromDisk()
+        if (!saverStarted) {
+            saverStarted = true
+            scope.launch {
+                while (true) {
+                    kotlinx.coroutines.delay(2000)
+                    val pl = player
+                    if (pl != null && pl.mediaItemCount > 0) saveState()
+                }
+            }
+        }
         return p
     }
     fun reset() { player = null; playing = false; buffering = false }
+
+    fun saveState() {
+        if (!::store.isInitialized || queue.isEmpty()) return
+        val p = player
+        if (p != null && p.mediaItemCount > 0) {
+            savedPosition = p.currentPosition.coerceAtLeast(0)
+            if (p.duration > 0) savedDuration = p.duration
+        }
+        try {
+            store.savePlayback(queue, index, savedPosition, savedDuration,
+                shuffle, repeat, radioMode)
+        } catch (e: Exception) { /* salvar e enfeite, nunca quebra */ }
+    }
+
+    private fun restoreFromDisk() {
+        if (queue.isNotEmpty()) { restorePaused(); return }
+        val o = try { store.loadPlayback() } catch (e: Exception) { null } ?: return
+        val restored = songsOf(o.optJSONArray("queue"))
+        if (restored.isEmpty()) return
+        queue = restored
+        index = o.optInt("index", 0).coerceIn(0, restored.size - 1)
+        savedPosition = o.optLong("position", 0).coerceAtLeast(0)
+        savedDuration = o.optLong("duration", 0).coerceAtLeast(0)
+        shuffle = o.optBoolean("shuffle"); repeat = o.optInt("repeat", 0)
+        radioMode = o.optBoolean("radio")
+        restorePaused()
+    }
+
+    // Prepara a musica atual PAUSADA na posicao salva (sem tocar sozinha).
+    private fun restorePaused() {
+        val s = current ?: return
+        val p = player ?: return
+        if (p.mediaItemCount > 0) return
+        val seq = ++playSeq
+        val resumeMs = savedPosition
+        if (store.isDownloaded(s.id)) {
+            p.setMediaItem(mediaItem(s), resumeMs); p.prepare()
+            p.playWhenReady = false; return
+        }
+        buffering = true
+        scope.launch {
+            var url: String? = null
+            try { url = Api.resolveDirect(store, s.id) } catch (e: Exception) {}
+            if (url == null) url = Api.streamUrl(s.id)
+            if (seq != playSeq || current?.id != s.id) return@launch
+            buffering = false
+            if (p.mediaItemCount == 0) {
+                p.setMediaItem(mediaItem(s, url), resumeMs)
+                p.prepare(); p.playWhenReady = false
+            }
+        }
+    }
 
     private fun mediaItem(s: Song, url: String? = null): MediaItem {
         val local = store.downloadFile(s.id)
@@ -130,11 +207,11 @@ object PlayerController {
             app.startService(Intent(app, PlaybackService::class.java))
         } catch (e: Exception) { /* segue sem servico */ }
         queue = list; index = start.coerceIn(0, list.size - 1); radioMode = radio
-        retries = 0
+        retries = 0; savedPosition = 0; savedDuration = 0
         startCurrent()
     }
 
-    private fun startCurrent(forceResolve: Boolean = false) {
+    private fun startCurrent(forceResolve: Boolean = false, resumeMs: Long = 0) {
         val s = current ?: return
         val p = player ?: return
         error = null
@@ -142,7 +219,8 @@ object PlayerController {
         store.addHistory(s)
         if (radioMode && index >= queue.size - 2) extendRadio(s)
         if (store.isDownloaded(s.id)) {
-            p.setMediaItem(mediaItem(s)); p.prepare(); p.play(); return
+            p.setMediaItem(mediaItem(s), resumeMs); p.prepare(); p.play()
+            saveState(); return
         }
         // Resolve direto do aparelho (IP residencial) antes de tocar;
         // se nao der, sonda a ponte ate ela acertar (502 ~50% das vezes).
@@ -155,9 +233,10 @@ object PlayerController {
                 url = Api.streamUrl(s.id)
             }
             if (seq != playSeq || current?.id != s.id) return@launch
-            p.setMediaItem(mediaItem(s, url))
+            p.setMediaItem(mediaItem(s, url), resumeMs)
             p.prepare()
             p.play()
+            saveState()
         }
     }
 
@@ -182,11 +261,20 @@ object PlayerController {
     }
 
     fun toggle() {
-        val p = player ?: return
-        if (p.isPlaying) p.pause() else p.play()
+        val p = player
+        if (p == null || p.mediaItemCount == 0) {
+            // Player morreu (saiu do app pausado): retoma de onde parou.
+            if (current != null) {
+                retries = 0
+                if (p == null) return
+                startCurrent(resumeMs = savedPosition)
+            }
+            return
+        }
+        if (p.isPlaying) { p.pause(); saveState() } else p.play()
     }
     fun next() {
-        retries = 0
+        retries = 0; savedPosition = 0; savedDuration = 0
         if (queue.isEmpty()) return
         index = if (shuffle && queue.size > 1) {
             var n = index; while (n == index) n = queue.indices.random(); n
@@ -197,10 +285,11 @@ object PlayerController {
         retries = 0
         val p = player ?: return
         if (p.currentPosition > 4000) { p.seekTo(0); return }
-        if (index > 0) { index--; startCurrent() } else p.seekTo(0)
+        if (index > 0) { index--; savedPosition = 0; savedDuration = 0; startCurrent() }
+        else { p.seekTo(0); savedPosition = 0; saveState() }
     }
     fun jumpTo(i: Int) {
-        retries = 0
+        retries = 0; savedPosition = 0; savedDuration = 0
         if (i in queue.indices) { index = i; startCurrent() }
     }
     fun addToQueue(s: Song) {
@@ -213,7 +302,12 @@ object PlayerController {
     }
     fun toggleShuffle() { shuffle = !shuffle }
     fun cycleRepeat() { repeat = (repeat + 1) % 3 }
-    fun position(): Long = player?.currentPosition ?: 0
-    fun duration(): Long = player?.duration?.takeIf { it > 0 } ?: 0
-    fun seekTo(ms: Long) { player?.seekTo(ms) }
+    fun position(): Long =
+        player?.takeIf { it.mediaItemCount > 0 }?.currentPosition ?: savedPosition
+    fun duration(): Long =
+        player?.duration?.takeIf { it > 0 } ?: savedDuration
+    fun seekTo(ms: Long) {
+        savedPosition = ms.coerceAtLeast(0)
+        player?.seekTo(ms); saveState()
+    }
 }

@@ -8,8 +8,33 @@ import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -28,10 +53,23 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.MergingMediaSource
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.ui.PlayerView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -41,6 +79,9 @@ import coil.compose.AsyncImage
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
 
 val Bg = Color(0xFF0B0614)
 val Card = Color(0xFF1B1230)
@@ -62,6 +103,15 @@ class MainActivity : ComponentActivity() {
         PlayerController.ensure(this)
         setContent { LevyraTheme { App(store) } }
     }
+    override fun onResume() {
+        super.onResume()
+        // Voltou pro app: garante player vivo/restaurado (posicao e fila).
+        PlayerController.ensure(this)
+    }
+    override fun onPause() {
+        PlayerController.saveState()
+        super.onPause()
+    }
 }
 
 @Composable
@@ -78,6 +128,39 @@ fun fmtMs(ms: Long): String {
     if (ms <= 0) return "0:00"
     val s = ms / 1000
     return "%d:%02d".format(s / 60, s % 60)
+}
+
+@Composable
+fun EnterAnim(index: Int = 0, content: @Composable () -> Unit) {
+    var visible by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        delay((index.coerceIn(0, 14) * 38).toLong())
+        visible = true
+    }
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(tween(320, easing = FastOutSlowInEasing)) +
+            slideInVertically(tween(380, easing = FastOutSlowInEasing)) { it / 3 } +
+            scaleIn(tween(380, easing = FastOutSlowInEasing), initialScale = 0.96f),
+        exit = fadeOut(tween(160))
+    ) { content() }
+}
+
+@Composable
+fun PlayingBars() {
+    val transition = rememberInfiniteTransition(label = "playing-bars")
+    Row(horizontalArrangement = Arrangement.spacedBy(2.dp),
+        verticalAlignment = Alignment.Bottom, modifier = Modifier.height(16.dp)) {
+        listOf(420, 560, 360).forEachIndexed { i, duration ->
+            val h by transition.animateFloat(
+                initialValue = 0.35f, targetValue = 1f,
+                animationSpec = infiniteRepeatable(
+                    tween(duration, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+                label = "bar-$i")
+            Box(Modifier.width(3.dp).fillMaxHeight(h)
+                .clip(RoundedCornerShape(2.dp)).background(Green))
+        }
+    }
 }
 
 @Composable
@@ -101,21 +184,37 @@ fun App(store: Store) {
 
     Box(Modifier.fillMaxSize().background(
         Brush.verticalGradient(listOf(Color(0xFF1E0A3C), Bg, Bg)))) {
-        Column(Modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxSize().statusBarsPadding()) {
             Box(Modifier.weight(1f)) {
-                when (tab) {
-                    0 -> HomeScreen(store, profileTick, ::say)
-                    1 -> SearchScreen(store, partyCode, ::say)
-                    2 -> LibraryScreen(store, profileTick, ::say)
-                    3 -> PartyScreen(store, partyCode, { partyCode = it
-                        store.putString("partyCode", it) }, ::say)
-                    else -> AccountScreen(store, { profileTick++ }, ::say)
+                AnimatedContent(
+                    targetState = tab,
+                    transitionSpec = {
+                        val dir = if (targetState >= initialState) 1 else -1
+                        (fadeIn(tween(260)) + slideInHorizontally(
+                            tween(340, easing = FastOutSlowInEasing)) { dir * it / 5 })
+                            .togetherWith(fadeOut(tween(180)) + slideOutHorizontally(
+                                tween(260, easing = FastOutSlowInEasing)) { -dir * it / 7 })
+                    }, label = "tab-transition") { currentTab ->
+                    when (currentTab) {
+                        0 -> HomeScreen(store, profileTick, ::say)
+                        1 -> SearchScreen(store, partyCode, ::say)
+                        2 -> LibraryScreen(store, profileTick, ::say)
+                        3 -> PartyScreen(store, partyCode, { partyCode = it
+                            store.putString("partyCode", it) }, ::say)
+                        else -> AccountScreen(store, { profileTick++ }, ::say)
+                    }
                 }
             }
-            if (PlayerController.current != null && !showPlayer) {
+            AnimatedVisibility(
+                visible = PlayerController.current != null && !showPlayer,
+                enter = fadeIn(tween(280)) + slideInVertically(
+                    tween(380, easing = FastOutSlowInEasing)) { it } +
+                    scaleIn(tween(380), initialScale = 0.94f),
+                exit = fadeOut(tween(180)) + slideOutVertically(tween(240)) { it }) {
                 MiniPlayer(onOpen = { showPlayer = true })
             }
-            NavigationBar(containerColor = Color(0xFF140B26)) {
+            NavigationBar(containerColor = Color(0xFF140B26),
+                windowInsets = NavigationBarDefaults.windowInsets) {
                 val tabs = listOf(
                     Triple(Icons.Filled.Home, "Inicio", 0),
                     Triple(Icons.Filled.Search, "Buscar", 1),
@@ -123,9 +222,14 @@ fun App(store: Store) {
                     Triple(Icons.Filled.Celebration, "Festa", 3),
                     Triple(Icons.Filled.AccountCircle, "Conta", 4))
                 tabs.forEach { (icon, label, i) ->
+                    val iconScale by animateFloatAsState(
+                        if (tab == i) 1.18f else 1f,
+                        spring(dampingRatio = 0.55f, stiffness = 420f), label = "nav-icon")
                     NavigationBarItem(
                         selected = tab == i, onClick = { tab = i },
-                        icon = { Icon(icon, label) }, label = { Text(label, fontSize = 11.sp) },
+                        icon = { Icon(icon, label, Modifier.graphicsLayer {
+                            scaleX = iconScale; scaleY = iconScale }) },
+                        label = { Text(label, fontSize = 11.sp) },
                         colors = NavigationBarItemDefaults.colors(
                             selectedIconColor = Color.White, selectedTextColor = Color.White,
                             indicatorColor = Violet2, unselectedIconColor = Muted,
@@ -133,17 +237,27 @@ fun App(store: Store) {
                 }
             }
         }
-        if (showPlayer) {
+        AnimatedVisibility(
+            visible = showPlayer,
+            enter = fadeIn(tween(260)) + slideInVertically(
+                tween(460, easing = FastOutSlowInEasing)) { it } +
+                scaleIn(tween(460, easing = FastOutSlowInEasing), initialScale = 0.96f),
+            exit = fadeOut(tween(220)) + slideOutVertically(
+                tween(360, easing = FastOutSlowInEasing)) { it }) {
             PlayerScreen(store, onClose = { showPlayer = false }, say = ::say)
         }
-        toast?.let {
-            Box(Modifier.fillMaxSize().padding(bottom = 150.dp),
-                contentAlignment = Alignment.BottomCenter) {
-                Surface(shape = RoundedCornerShape(16.dp), color = Card2,
-                    shadowElevation = 8.dp) {
-                    Text(it, Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
-                        color = Color.White, fontSize = 14.sp)
-                }
+        AnimatedVisibility(
+            visible = toast != null,
+            enter = fadeIn(tween(220)) + slideInVertically(
+                tween(320, easing = FastOutSlowInEasing)) { it / 2 } +
+                scaleIn(tween(320), initialScale = 0.9f),
+            exit = fadeOut(tween(200)) + slideOutVertically(tween(240)) { it / 2 },
+            modifier = Modifier.align(Alignment.BottomCenter)
+                .padding(bottom = 150.dp)) {
+            Surface(shape = RoundedCornerShape(16.dp), color = Card2,
+                shadowElevation = 8.dp) {
+                Text(toast ?: "", Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
+                    color = Color.White, fontSize = 14.sp)
             }
         }
     }
@@ -151,9 +265,11 @@ fun App(store: Store) {
 
 @Composable
 fun Header(title: String, sub: String) {
-    Column(Modifier.padding(start = 20.dp, end = 20.dp, top = 22.dp, bottom = 8.dp)) {
-        Text(title, fontSize = 30.sp, fontWeight = FontWeight.Bold, color = Color.White)
-        Text(sub, fontSize = 13.sp, color = Muted)
+    EnterAnim {
+        Column(Modifier.padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 8.dp)) {
+            Text(title, fontSize = 30.sp, fontWeight = FontWeight.Bold, color = Color.White)
+            Text(sub, fontSize = 13.sp, color = Muted)
+        }
     }
 }
 
@@ -172,23 +288,37 @@ fun Thumb(url: String, size: Int = 52, round: Int = 10) {
 
 @Composable
 fun SongRow(store: Store, s: Song, onPlay: () -> Unit, say: (String) -> Unit,
-            partyCode: String = "", trailing: (@Composable () -> Unit)? = null) {
+            partyCode: String = "", trailing: (@Composable () -> Unit)? = null,
+            animIndex: Int = 0) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var menu by remember { mutableStateOf(false) }
     var favTick by remember { mutableStateOf(0) }
     val isCurrent = PlayerController.current?.id == s.id
+    val titleColor by animateColorAsState(
+        if (isCurrent) Green else Color.White, tween(300), label = "song-title")
+    val thumbScale by animateFloatAsState(
+        if (isCurrent && PlayerController.playing) 1.07f else 1f,
+        spring(dampingRatio = 0.5f, stiffness = 300f), label = "song-thumb")
+    EnterAnim(animIndex) {
     Row(Modifier.fillMaxWidth().clickable { onPlay() }
         .padding(horizontal = 16.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        Thumb(s.thumb)
+        Box(Modifier.graphicsLayer { scaleX = thumbScale; scaleY = thumbScale }) {
+            Thumb(s.thumb)
+        }
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
-            Text(s.title, color = if (isCurrent) Green else Color.White,
+            Text(s.title, color = titleColor,
                 fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
                 maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 15.sp)
             Text(s.artist + if (s.duration.isNotEmpty()) "  ·  " + s.duration else "",
                 color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 13.sp)
+        }
+        AnimatedVisibility(visible = isCurrent && PlayerController.playing,
+            enter = fadeIn(tween(220)) + scaleIn(tween(280), initialScale = 0.7f),
+            exit = fadeOut(tween(160)) + scaleOut(tween(160), targetScale = 0.7f)) {
+            PlayingBars()
         }
         if (store.isDownloaded(s.id))
             Icon(Icons.Filled.DownloadDone, "baixada", tint = Green, modifier = Modifier.size(18.dp))
@@ -244,6 +374,7 @@ fun SongRow(store: Store, s: Song, onPlay: () -> Unit, say: (String) -> Unit,
             }
         }
     }
+    }
 }
 
 @Composable
@@ -269,6 +400,7 @@ fun HomeScreen(store: Store, profileTick: Int, say: (String) -> Unit) {
                 LazyRow(contentPadding = PaddingValues(horizontal = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     itemsIndexed(history.take(12)) { i, s ->
+                        EnterAnim(i) {
                         Column(Modifier.width(120.dp).clickable {
                             PlayerController.playList(ctx, history, i) }) {
                             Thumb(s.thumb, 120, 14)
@@ -278,6 +410,7 @@ fun HomeScreen(store: Store, profileTick: Int, say: (String) -> Unit) {
                             Text(s.artist, color = Muted, fontSize = 12.sp,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
+                        }
                     }
                 }
             }
@@ -285,7 +418,7 @@ fun HomeScreen(store: Store, profileTick: Int, say: (String) -> Unit) {
         if (favorites.isNotEmpty()) {
             item { SectionTitle("Teus favoritos") }
             itemsIndexed(favorites.take(5)) { i, s ->
-                SongRow(store, s, { PlayerController.playList(ctx, favorites, i) }, say)
+                SongRow(store, s, { PlayerController.playList(ctx, favorites, i) }, say, animIndex = i)
             }
         }
         if (loading) item {
@@ -300,7 +433,7 @@ fun HomeScreen(store: Store, profileTick: Int, say: (String) -> Unit) {
         shelves.forEach { (name, songs) ->
             item { SectionTitle(name) }
             itemsIndexed(songs) { i, s ->
-                SongRow(store, s, { PlayerController.playList(ctx, songs, i) }, say)
+                SongRow(store, s, { PlayerController.playList(ctx, songs, i) }, say, animIndex = i)
             }
         }
         item { Spacer(Modifier.height(24.dp)) }
@@ -309,8 +442,10 @@ fun HomeScreen(store: Store, profileTick: Int, say: (String) -> Unit) {
 
 @Composable
 fun SectionTitle(t: String) {
-    Text(t, fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Color.White,
-        modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 22.dp, bottom = 8.dp))
+    EnterAnim {
+        Text(t, fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Color.White,
+            modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 22.dp, bottom = 8.dp))
+    }
 }
 
 @Composable
@@ -343,8 +478,13 @@ fun SearchScreen(store: Store, partyCode: String, say: (String) -> Unit) {
             placeholder = { Text("O que tu quer ouvir?", color = Muted) },
             leadingIcon = { Icon(Icons.Filled.Search, null, tint = Muted) },
             trailingIcon = {
-                if (q.isNotEmpty()) IconButton(onClick = { doSearch(q) }) {
-                    Icon(Icons.Filled.ArrowForward, "buscar", tint = Violet)
+                AnimatedVisibility(visible = q.isNotEmpty(),
+                    enter = fadeIn(tween(180)) + scaleIn(
+                        spring(dampingRatio = 0.5f, stiffness = 400f), initialScale = 0.5f),
+                    exit = fadeOut(tween(140)) + scaleOut(tween(140), targetScale = 0.5f)) {
+                    IconButton(onClick = { doSearch(q) }) {
+                        Icon(Icons.Filled.ArrowForward, "buscar", tint = Violet)
+                    }
                 }
             },
             singleLine = true,
@@ -358,32 +498,36 @@ fun SearchScreen(store: Store, partyCode: String, say: (String) -> Unit) {
                 focusedContainerColor = Card, unfocusedContainerColor = Card,
                 focusedTextColor = Color.White, unfocusedTextColor = Color.White),
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp))
-        if (loading) Box(Modifier.fillMaxWidth().padding(30.dp), Alignment.Center) {
-            CircularProgressIndicator(color = Violet)
+        AnimatedVisibility(visible = loading,
+            enter = fadeIn(tween(200)) + scaleIn(tween(260), initialScale = 0.8f),
+            exit = fadeOut(tween(160))) {
+            Box(Modifier.fillMaxWidth().padding(30.dp), Alignment.Center) {
+                CircularProgressIndicator(color = Violet)
+            }
         }
         LazyColumn(Modifier.fillMaxSize()) {
             if (!searched && recents.isNotEmpty()) {
                 item { SectionTitle("Buscas recentes") }
-                items(recents) { r ->
-                    Row(Modifier.fillMaxWidth().clickable { doSearch(r) }
+                itemsIndexed(recents) { i, r ->
+                    EnterAnim(i) { Row(Modifier.fillMaxWidth().clickable { doSearch(r) }
                         .padding(horizontal = 20.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Filled.History, null, tint = Muted)
                         Spacer(Modifier.width(12.dp))
                         Text(r, color = Color.White, fontSize = 15.sp)
-                    }
+                    } }
                 }
             }
             if (songs.isNotEmpty()) {
                 item { SectionTitle("Musicas") }
                 itemsIndexed(songs) { i, s ->
-                    SongRow(store, s, { PlayerController.playList(ctx, songs, i) }, say, partyCode)
+                    SongRow(store, s, { PlayerController.playList(ctx, songs, i) }, say, partyCode, animIndex = i)
                 }
             }
             if (artists.isNotEmpty()) {
                 item { SectionTitle("Artistas") }
-                items(artists) { a ->
-                    Row(Modifier.fillMaxWidth().clickable { doSearch(a.title) }
+                itemsIndexed(artists) { i, a ->
+                    EnterAnim(i) { Row(Modifier.fillMaxWidth().clickable { doSearch(a.title) }
                         .padding(horizontal = 16.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically) {
                         Box(Modifier.size(52.dp).clip(CircleShape)) { Thumb(a.thumb, 52, 26) }
@@ -392,13 +536,13 @@ fun SearchScreen(store: Store, partyCode: String, say: (String) -> Unit) {
                             Text(a.title, color = Color.White, fontSize = 15.sp)
                             Text(a.subtitle.ifEmpty { "Artista" }, color = Muted, fontSize = 13.sp)
                         }
-                    }
+                    } }
                 }
             }
             if (albums.isNotEmpty()) {
                 item { SectionTitle("Albuns") }
-                items(albums) { a ->
-                    Row(Modifier.fillMaxWidth().clickable { doSearch(a.title + " " + a.subtitle) }
+                itemsIndexed(albums) { i, a ->
+                    EnterAnim(i) { Row(Modifier.fillMaxWidth().clickable { doSearch(a.title + " " + a.subtitle) }
                         .padding(horizontal = 16.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically) {
                         Thumb(a.thumb)
@@ -409,7 +553,7 @@ fun SearchScreen(store: Store, partyCode: String, say: (String) -> Unit) {
                             Text(a.subtitle, color = Muted, fontSize = 13.sp,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
-                    }
+                    } }
                 }
             }
             if (searched && !loading && songs.isEmpty() && artists.isEmpty())
@@ -462,7 +606,10 @@ fun LibraryScreen(store: Store, profileTick: Int, say: (String) -> Unit) {
             .padding(horizontal = 16.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             sections.forEach { (id, label) ->
-                FilterChip(selected = section == id, onClick = {
+                val chipScale by animateFloatAsState(if (section == id) 1.06f else 1f,
+                    spring(dampingRatio = 0.55f, stiffness = 420f), label = "chip")
+                FilterChip(selected = section == id, modifier = Modifier.graphicsLayer {
+                    scaleX = chipScale; scaleY = chipScale }, onClick = {
                     section = id
                     if (id in listOf("liked", "playlists", "albums", "artists", "history"))
                         loadLib(id)
@@ -472,23 +619,34 @@ fun LibraryScreen(store: Store, profileTick: Int, say: (String) -> Unit) {
                         containerColor = Card, labelColor = Muted))
             }
         }
-        if (loading) Box(Modifier.fillMaxWidth().padding(30.dp), Alignment.Center) {
-            CircularProgressIndicator(color = Violet)
+        AnimatedVisibility(visible = loading,
+            enter = fadeIn(tween(200)) + scaleIn(tween(260), initialScale = 0.8f),
+            exit = fadeOut(tween(160))) {
+            Box(Modifier.fillMaxWidth().padding(30.dp), Alignment.Center) {
+                CircularProgressIndicator(color = Violet)
+            }
         }
+        AnimatedContent(targetState = section,
+            transitionSpec = {
+                (fadeIn(tween(240)) + slideInHorizontally(
+                    tween(320, easing = FastOutSlowInEasing)) { it / 6 })
+                    .togetherWith(fadeOut(tween(160)) + slideOutHorizontally(
+                        tween(220, easing = FastOutSlowInEasing)) { -it / 8 })
+            }, label = "library-section") { currentSection ->
         LazyColumn(Modifier.fillMaxSize()) {
-            when (section) {
+            when (currentSection) {
                 "favoritos" -> {
                     val favs = store.favorites()
                     if (favs.isEmpty()) item { EmptyText("Nenhum favorito ainda. Toca nos tres pontinhos de uma musica e favorita.") }
                     itemsIndexed(favs) { i, s ->
-                        SongRow(store, s, { PlayerController.playList(ctx, favs, i) }, say)
+                        SongRow(store, s, { PlayerController.playList(ctx, favs, i) }, say, animIndex = i)
                     }
                 }
                 "historico" -> {
                     val h = store.history()
                     if (h.isEmpty()) item { EmptyText("Nada tocado ainda.") }
                     itemsIndexed(h) { i, s ->
-                        SongRow(store, s, { PlayerController.playList(ctx, h, i) }, say)
+                        SongRow(store, s, { PlayerController.playList(ctx, h, i) }, say, animIndex = i)
                     }
                 }
                 "downloads" -> {
@@ -508,7 +666,7 @@ fun LibraryScreen(store: Store, profileTick: Int, say: (String) -> Unit) {
                     val q = PlayerController.queue
                     if (q.isEmpty()) item { EmptyText("Fila vazia.") }
                     itemsIndexed(q) { i, s ->
-                        SongRow(store, s, { PlayerController.jumpTo(i) }, say)
+                        SongRow(store, s, { PlayerController.jumpTo(i) }, say, animIndex = i)
                     }
                 }
                 else -> {
@@ -516,10 +674,10 @@ fun LibraryScreen(store: Store, profileTick: Int, say: (String) -> Unit) {
                     if (!loading && libSongs.isEmpty() && libItems.isEmpty())
                         item { EmptyText("Nada aqui ainda na tua conta.") }
                     itemsIndexed(libSongs) { i, s ->
-                        SongRow(store, s, { PlayerController.playList(ctx, libSongs, i) }, say)
+                        SongRow(store, s, { PlayerController.playList(ctx, libSongs, i) }, say, animIndex = i)
                     }
-                    items(libItems) { it ->
-                        Row(Modifier.fillMaxWidth().clickable {
+                    itemsIndexed(libItems) { i, it ->
+                        EnterAnim(i) { Row(Modifier.fillMaxWidth().clickable {
                             loading = true
                             scope.launch {
                                 try {
@@ -540,11 +698,12 @@ fun LibraryScreen(store: Store, profileTick: Int, say: (String) -> Unit) {
                                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                             Icon(Icons.Filled.ChevronRight, null, tint = Muted)
-                        }
+                        } }
                     }
                 }
             }
             item { Spacer(Modifier.height(24.dp)) }
+        }
         }
     }
 }
@@ -606,8 +765,11 @@ fun PartyScreen(store: Store, code: String, setCode: (String) -> Unit, say: (Str
                     colors = ButtonDefaults.buttonColors(containerColor = Violet2),
                     shape = RoundedCornerShape(16.dp)) { Text("Entrar") }
             }
-            status?.let { Text(it, color = Muted, fontSize = 13.sp,
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp)) }
+            AnimatedContent(targetState = status, label = "party-status",
+                transitionSpec = { fadeIn(tween(240)).togetherWith(fadeOut(tween(160))) }) { st ->
+                if (st != null) Text(st, color = Muted, fontSize = 13.sp,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
+            }
             if (code.isNotEmpty()) {
                 Row(Modifier.padding(horizontal = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -659,14 +821,18 @@ fun PartyScreen(store: Store, code: String, setCode: (String) -> Unit, say: (Str
                     }, colors = ButtonDefaults.buttonColors(containerColor = Violet2),
                         shape = RoundedCornerShape(16.dp)) { Text("Buscar") }
                 }
-                if (searching) Box(Modifier.fillMaxWidth().padding(20.dp), Alignment.Center) {
-                    CircularProgressIndicator(color = Violet)
+                AnimatedVisibility(visible = searching,
+                    enter = fadeIn(tween(200)) + scaleIn(tween(260), initialScale = 0.8f),
+                    exit = fadeOut(tween(160))) {
+                    Box(Modifier.fillMaxWidth().padding(20.dp), Alignment.Center) {
+                        CircularProgressIndicator(color = Violet)
+                    }
                 }
             }
         }
         if (results.isNotEmpty()) {
             item { SectionTitle("Toca pra pedir") }
-            items(results) { s ->
+            itemsIndexed(results) { i, s ->
                 SongRow(store, s, {
                     scope.launch {
                         try {
@@ -675,17 +841,17 @@ fun PartyScreen(store: Store, code: String, setCode: (String) -> Unit, say: (Str
                             say("Pedido enviado: " + s.title); results = emptyList(); q = ""
                         } catch (e: Exception) { say(e.message ?: "pedido falhou") }
                     }
-                }, say, partyCode = code)
+                }, say, partyCode = code, animIndex = i)
             }
         }
         if (code.isNotEmpty()) {
             item { SectionTitle("Fila da festa") }
             if (songs.isEmpty()) item { EmptyText("Nenhum pedido ainda. Pede a primeira!") }
-            items(songs) { it ->
+            itemsIndexed(songs) { i, it ->
                 val s = Song.from(it.optJSONObject("song") ?: JSONObject())
                 val seq = it.optLong("seq")
                 val by = it.optJSONObject("by")?.optString("name") ?: ""
-                SongRow(store, s, {}, say, trailing = {
+                SongRow(store, s, {}, say, animIndex = i, trailing = {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         IconButton(onClick = { scope.launch {
                             try { Api.partyVote(code, seq, voter); say("Voto enviado") }
@@ -730,12 +896,16 @@ fun AccountScreen(store: Store, onProfileChange: () -> Unit, say: (String) -> Un
             .padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             profiles.forEach { pr ->
                 val selected = pr.id == active.id
+                val avatarScale by animateFloatAsState(if (selected) 1.12f else 1f,
+                    spring(dampingRatio = 0.5f, stiffness = 380f), label = "profile")
                 Column(horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier.clickable {
                         store.setActiveProfile(pr.id); tick++; onProfileChange()
                         say("Perfil " + pr.name)
                     }) {
-                    Box(Modifier.size(64.dp).clip(CircleShape)
+                    Box(Modifier.size(64.dp).graphicsLayer {
+                            scaleX = avatarScale; scaleY = avatarScale }
+                        .clip(CircleShape)
                         .background(Color(android.graphics.Color.parseColor(pr.color))),
                         contentAlignment = Alignment.Center) {
                         Text(pr.name.take(1).uppercase(), color = Color.White,
@@ -951,8 +1121,29 @@ fun AccountScreen(store: Store, onProfileChange: () -> Unit, say: (String) -> Un
                 }
             }
         }
+        SectionTitle("Canvas")
+        Surface(Modifier.padding(horizontal = 16.dp), shape = RoundedCornerShape(20.dp),
+            color = Card) {
+            var canvasOn by remember { mutableStateOf(store.canvasEnabled()) }
+    var showVideo by remember { mutableStateOf(false) }
+            Row(Modifier.padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Filled.AutoAwesome, null, tint = Violet)
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text("Arte animada no player", color = Color.White,
+                        fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Text("Capa viva, aurora e visualizador atras da musica. " +
+                        "Desliga se pesar no aparelho.", color = Muted, fontSize = 13.sp)
+                }
+                Switch(checked = canvasOn, onCheckedChange = {
+                    canvasOn = it; store.setCanvasEnabled(it)
+                    say(if (it) "Canvas ligado" else "Canvas desligado")
+                }, colors = SwitchDefaults.colors(checkedThumbColor = Color.White,
+                    checkedTrackColor = Violet2))
+            }
+        }
         Spacer(Modifier.height(16.dp))
-        Text("Levyra mobile 1.0.0 · Dimension", color = Muted, fontSize = 12.sp,
+        Text("Levyra mobile 1.2.0 · Dimension", color = Muted, fontSize = 12.sp,
             modifier = Modifier.padding(horizontal = 20.dp))
         Spacer(Modifier.height(30.dp))
     }
@@ -965,23 +1156,52 @@ fun MiniPlayer(onOpen: () -> Unit) {
         modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
             .clip(RoundedCornerShape(18.dp)).clickable { onOpen() }) {
         Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
-            Thumb(s.thumb, 48, 10)
+            val miniPulse = rememberInfiniteTransition(label = "mini-pulse")
+            val miniScale by miniPulse.animateFloat(1f,
+                if (PlayerController.playing) 1.06f else 1f,
+                infiniteRepeatable(tween(650, easing = FastOutSlowInEasing),
+                    RepeatMode.Reverse), label = "mini-scale")
+            Box(Modifier.graphicsLayer { scaleX = miniScale; scaleY = miniScale }) {
+                Thumb(s.thumb, 48, 10)
+            }
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
-                Text(s.title, color = Color.White, fontSize = 14.sp,
-                    fontWeight = FontWeight.Bold, maxLines = 1,
-                    overflow = TextOverflow.Ellipsis)
-                Text(s.artist, color = Muted, fontSize = 12.sp, maxLines = 1,
-                    overflow = TextOverflow.Ellipsis)
+                AnimatedContent(targetState = s.id, label = "mini-title",
+                    transitionSpec = {
+                        (fadeIn(tween(240)) + slideInVertically(tween(300)) { it / 2 })
+                            .togetherWith(fadeOut(tween(150)) +
+                                slideOutVertically(tween(200)) { -it / 2 })
+                    }) {
+                    Column {
+                        Text(s.title, color = Color.White, fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis)
+                        Text(s.artist, color = Muted, fontSize = 12.sp, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis)
+                    }
+                }
             }
+            AnimatedVisibility(visible = PlayerController.playing,
+                enter = fadeIn(tween(200)) + scaleIn(tween(260), initialScale = 0.7f),
+                exit = fadeOut(tween(150))) { PlayingBars() }
+            Spacer(Modifier.width(4.dp))
             IconButton(onClick = { PlayerController.prev() }) {
                 Icon(Icons.Filled.SkipPrevious, "anterior", tint = Color.White)
             }
             IconButton(onClick = { PlayerController.toggle() }) {
-                if (PlayerController.buffering)
-                    CircularProgressIndicator(color = Violet, modifier = Modifier.size(24.dp))
-                else Icon(if (PlayerController.playing) Icons.Filled.Pause
-                    else Icons.Filled.PlayArrow, "tocar/pausar", tint = Color.White)
+                AnimatedContent(targetState = PlayerController.playing,
+                    label = "mini-play",
+                    transitionSpec = {
+                        (fadeIn(tween(160)) + scaleIn(
+                            spring(dampingRatio = 0.5f, stiffness = 500f),
+                            initialScale = 0.55f)).togetherWith(
+                            fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.55f))
+                    }) { playing ->
+                    if (PlayerController.buffering)
+                        CircularProgressIndicator(color = Violet, modifier = Modifier.size(24.dp))
+                    else Icon(if (playing) Icons.Filled.Pause
+                        else Icons.Filled.PlayArrow, "tocar/pausar", tint = Color.White)
+                }
             }
             IconButton(onClick = { PlayerController.next() }) {
                 Icon(Icons.Filled.SkipNext, "proxima", tint = Color.White)
@@ -1007,6 +1227,160 @@ fun parseLyrics(synced: String, plain: String): List<LyricLine> {
     return plain.lines().filter { it.isNotBlank() }.map { LyricLine(-1, it.trim()) }
 }
 
+// Canvas visual: arte animada gerada no aparelho a partir da capa.
+// NADA de videoclipe — capa viva (zoom/pan lento), aurora, particulas,
+// aneis e visualizador. Estilo muda por musica (hash do id).
+@Composable
+fun CanvasArt(song: Song, playing: Boolean, dimmed: Boolean) {
+    val style = ((song.id.hashCode() % 3) + 3) % 3
+    val energy by animateFloatAsState(if (playing) 1f else 0.25f,
+        tween(700, easing = FastOutSlowInEasing), label = "canvas-energy")
+    val dim by animateFloatAsState(if (dimmed) 0.45f else 1f,
+        tween(450), label = "canvas-dim")
+    val transition = rememberInfiniteTransition(label = "canvas")
+    val phase by transition.animateFloat(0f, 1f,
+        infiniteRepeatable(tween(14000, easing = LinearEasing)), label = "phase")
+    val breathe by transition.animateFloat(0f, 1f,
+        infiniteRepeatable(tween(5200, easing = FastOutSlowInEasing),
+            RepeatMode.Reverse), label = "breathe")
+    val palette = when (style) {
+        0 -> listOf(Violet, Green, Color(0xFFEC4899))
+        1 -> listOf(Color(0xFF38BDF8), Violet, Green)
+        else -> listOf(Color(0xFFF59E0B), Color(0xFFEC4899), Violet)
+    }
+    Box(Modifier.fillMaxSize()) {
+        if (song.thumb.isNotEmpty()) {
+            AsyncImage(song.thumb.replace("w120-h120", "w544-h544"), null,
+                Modifier.fillMaxSize().graphicsLayer {
+                    val zoom = 1.10f + breathe * 0.16f * energy
+                    scaleX = zoom; scaleY = zoom
+                    translationX = sin(phase * 2 * PI).toFloat() * 36f * energy
+                    translationY = cos(phase * 2 * PI).toFloat() * 26f * energy
+                    rotationZ = sin(phase * 2 * PI).toFloat() * 1.6f * energy
+                    alpha = 0.42f * dim
+                }, contentScale = ContentScale.Crop)
+        }
+        Canvas(Modifier.fillMaxSize()) {
+            val w = size.width; val h = size.height
+            // aurora: manchas de cor vagando
+            palette.forEachIndexed { i, color ->
+                val cx = w * (0.22f + 0.28f * i) +
+                    sin((phase + i * 0.33f) * 2 * PI).toFloat() * w * 0.10f * energy
+                val cy = h * (0.20f + 0.16f * i) +
+                    cos((phase * 0.8f + i * 0.4f) * 2 * PI).toFloat() * h * 0.07f * energy
+                val r = w * (0.42f + breathe * 0.08f)
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        listOf(color.copy(alpha = 0.30f * dim * energy),
+                            Color.Transparent),
+                        center = Offset(cx, cy), radius = r),
+                    radius = r, center = Offset(cx, cy))
+            }
+            // aneis pulsando do centro
+            for (ring in 0..2) {
+                val p = (phase * 2f + ring / 3f) % 1f
+                drawCircle(
+                    color = palette[ring].copy(alpha = (1f - p) * 0.22f * dim * energy),
+                    radius = w * (0.16f + p * 0.42f),
+                    center = Offset(w / 2f, h * 0.38f),
+                    style = Stroke(width = 2.5f))
+            }
+            // particulas subindo (posicoes fixas por musica)
+            val seed = song.id.hashCode()
+            for (i in 0 until 42) {
+                val rnd = ((seed * 31 + i * 2654435761L) % 1000).toFloat() / 1000f
+                val rnd2 = ((seed * 17 + i * 40503L) % 1000).toFloat() / 1000f
+                val x = (rnd * 1.7f % 1f) * w +
+                    sin((phase * 3f + i) * 2 * PI).toFloat() * 14f * energy
+                val y = h - ((phase * (0.25f + rnd2 * 0.5f) + rnd) % 1f) * h
+                val tw = 0.35f + 0.65f *
+                    (0.5f + 0.5f * sin((phase * 6f + i * 1.7f) * 2 * PI).toFloat())
+                drawCircle(
+                    color = Color.White.copy(alpha = 0.5f * tw * dim * energy),
+                    radius = 1.6f + rnd2 * 2.6f, center = Offset(x, y))
+            }
+            // visualizador embaixo
+            val bars = 28
+            val barW = w / (bars * 1.7f)
+            for (i in 0 until bars) {
+                val v = 0.18f + 0.82f * energy *
+                    (0.5f + 0.5f * sin((phase * 9f + i * 0.85f) * 2 * PI).toFloat()) *
+                    (0.55f + 0.45f * sin((phase * 4f + i * 0.31f) * 2 * PI).toFloat())
+                val bh = h * 0.16f * v
+                val x = w * 0.06f + i * (w * 0.88f / bars)
+                drawRoundRect(
+                    color = palette[i % palette.size].copy(alpha = 0.34f * dim),
+                    topLeft = Offset(x, h - bh),
+                    size = androidx.compose.ui.geometry.Size(barW, bh),
+                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(barW / 2f))
+            }
+        }
+        Box(Modifier.fillMaxSize().background(
+            Brush.verticalGradient(listOf(
+                Color.Black.copy(alpha = 0.18f), Color.Transparent,
+                Bg.copy(alpha = 0.72f), Bg))))
+    }
+}
+
+fun parseDurationMs(text: String): Long {
+    val parts = text.trim().split(":").mapNotNull { it.toLongOrNull() }
+    return when (parts.size) {
+        2 -> (parts[0] * 60 + parts[1]) * 1000
+        3 -> (parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1000
+        else -> 0
+    }
+}
+
+// Barra de progresso propria (a do Material quebrava no POCO: traco solto,
+// trilho sem preenchimento). Trilho + preenchimento + bolinha, toque e
+// arraste pra buscar.
+@Composable
+fun ProgressBar(pos: Long, dur: Long, onSeek: (Long) -> Unit) {
+    var dragFraction by remember { mutableStateOf<Float?>(null) }
+    val fraction = dragFraction ?: if (dur > 0)
+        (pos.toFloat() / dur).coerceIn(0f, 1f) else 0f
+    val shownPos = if (dragFraction != null && dur > 0)
+        (dragFraction!! * dur).toLong() else pos
+    Column(Modifier.fillMaxWidth()) {
+        BoxWithConstraints(Modifier.fillMaxWidth().height(30.dp)
+            .pointerInput(dur) {
+                if (dur <= 0) return@pointerInput
+                detectTapGestures { offset ->
+                    onSeek((offset.x / size.width).coerceIn(0f, 1f)
+                        .let { (it * dur).toLong() })
+                }
+            }
+            .pointerInput(dur) {
+                if (dur <= 0) return@pointerInput
+                detectDragGestures(
+                    onDragStart = { dragFraction =
+                        (it.x / size.width).coerceIn(0f, 1f) },
+                    onDragEnd = {
+                        dragFraction?.let { onSeek((it * dur).toLong()) }
+                        dragFraction = null
+                    },
+                    onDragCancel = { dragFraction = null }
+                ) { change, _ ->
+                    dragFraction = (change.position.x / size.width)
+                        .coerceIn(0f, 1f)
+                }
+            }, contentAlignment = Alignment.CenterStart) {
+            val width = maxWidth
+            Box(Modifier.fillMaxWidth().height(5.dp)
+                .clip(RoundedCornerShape(3.dp)).background(Card2))
+            Box(Modifier.width(width * fraction).height(5.dp)
+                .clip(RoundedCornerShape(3.dp))
+                .background(Brush.horizontalGradient(listOf(Violet, Green))))
+            Box(Modifier.offset(x = (width - 16.dp) * fraction)
+                .size(16.dp).clip(CircleShape).background(Color.White))
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(fmtMs(shownPos), color = Muted, fontSize = 12.sp)
+            Text(fmtMs(dur), color = Muted, fontSize = 12.sp)
+        }
+    }
+}
+
 @Composable
 fun PlayerScreen(store: Store, onClose: () -> Unit, say: (String) -> Unit) {
     val ctx = LocalContext.current
@@ -1020,6 +1394,7 @@ fun PlayerScreen(store: Store, onClose: () -> Unit, say: (String) -> Unit) {
     var lyricsLoading by remember { mutableStateOf(false) }
     var favTick by remember { mutableStateOf(0) }
     var downloading by remember { mutableStateOf<Int?>(null) }
+    var canvasOn by remember { mutableStateOf(store.canvasEnabled()) }
 
     LaunchedEffect(PlayerController.index, PlayerController.queue) {
         lyrics = emptyList()
@@ -1034,12 +1409,21 @@ fun PlayerScreen(store: Store, onClose: () -> Unit, say: (String) -> Unit) {
     }
     LaunchedEffect(Unit) {
         while (true) {
-            pos = PlayerController.position(); dur = PlayerController.duration()
+            pos = PlayerController.position()
+            dur = PlayerController.duration().takeIf { it > 0 }
+                ?: PlayerController.current?.let { parseDurationMs(it.duration) } ?: 0
             delay(500)
         }
     }
     Box(Modifier.fillMaxSize().background(
         Brush.verticalGradient(listOf(Color(0xFF2A1052), Bg)))) {
+        if (s != null) {
+            AnimatedVisibility(visible = canvasOn,
+                enter = fadeIn(tween(700)) + scaleIn(tween(900), initialScale = 1.06f),
+                exit = fadeOut(tween(450))) {
+                CanvasArt(s, PlayerController.playing, showLyrics || showQueue)
+            }
+        }
         if (s == null) {
             Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center) {
@@ -1049,8 +1433,9 @@ fun PlayerScreen(store: Store, onClose: () -> Unit, say: (String) -> Unit) {
             }
             return@Box
         }
-        Column(Modifier.fillMaxSize().padding(horizontal = 24.dp)) {
-            Row(Modifier.fillMaxWidth().padding(top = 18.dp),
+        Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()
+            .padding(horizontal = 24.dp)) {
+            Row(Modifier.fillMaxWidth().padding(top = 14.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onClose) {
                     Icon(Icons.Filled.KeyboardArrowDown, "fechar", tint = Color.White)
@@ -1065,7 +1450,7 @@ fun PlayerScreen(store: Store, onClose: () -> Unit, say: (String) -> Unit) {
             if (showQueue) {
                 LazyColumn(Modifier.weight(1f)) {
                     itemsIndexed(PlayerController.queue) { i, q ->
-                        SongRow(store, q, { PlayerController.jumpTo(i) }, say)
+                        SongRow(store, q, { PlayerController.jumpTo(i) }, say, animIndex = i)
                     }
                 }
             } else if (showLyrics) {
@@ -1088,17 +1473,27 @@ fun PlayerScreen(store: Store, onClose: () -> Unit, say: (String) -> Unit) {
                             LazyColumn(state = listState, modifier = Modifier.fillMaxSize(),
                                 contentPadding = PaddingValues(vertical = 40.dp)) {
                                 itemsIndexed(lyrics) { i, line ->
-                                    Text(line.text,
-                                        color = when {
+                                    val lineColor by animateColorAsState(when {
                                             i == currentLine -> Color.White
                                             line.timeMs >= 0 && line.timeMs < pos ->
                                                 Muted.copy(alpha = 0.45f)
                                             else -> Muted
-                                        },
+                                        }, tween(350), label = "lyric-color")
+                                    val lineScale by animateFloatAsState(
+                                        if (i == currentLine) 1.06f else 1f,
+                                        spring(dampingRatio = 0.6f, stiffness = 320f),
+                                        label = "lyric-scale")
+                                    Text(line.text,
+                                        color = lineColor,
                                         fontSize = if (i == currentLine) 24.sp else 19.sp,
                                         fontWeight = if (i == currentLine) FontWeight.Bold
                                             else FontWeight.Normal,
                                         modifier = Modifier.fillMaxWidth()
+                                            .graphicsLayer {
+                                                scaleX = lineScale; scaleY = lineScale
+                                                transformOrigin =
+                                                    androidx.compose.ui.graphics.TransformOrigin(0f, 0.5f)
+                                            }
                                             .clickable(enabled = line.timeMs >= 0) {
                                                 PlayerController.seekTo(line.timeMs)
                                             }
@@ -1109,44 +1504,90 @@ fun PlayerScreen(store: Store, onClose: () -> Unit, say: (String) -> Unit) {
                     }
                 }
             } else {
-                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    if (s.thumb.isNotEmpty())
-                        AsyncImage(s.thumb.replace("w120-h120", "w544-h544"), null,
-                            Modifier.fillMaxWidth(0.86f).aspectRatio(1f)
-                                .clip(RoundedCornerShape(24.dp)),
-                            contentScale = ContentScale.Crop)
-                    else Box(Modifier.fillMaxWidth(0.86f).aspectRatio(1f)
-                        .clip(RoundedCornerShape(24.dp)).background(Card2),
-                        contentAlignment = Alignment.Center) {
-                        Icon(Icons.Filled.MusicNote, null, tint = Violet,
-                            modifier = Modifier.size(90.dp))
+                Box(Modifier.weight(1f).fillMaxWidth()
+                    .padding(top = 8.dp, bottom = 20.dp),
+                    contentAlignment = Alignment.BottomCenter) {
+                    var rotation by remember { mutableStateOf(0f) }
+                    LaunchedEffect(PlayerController.playing) {
+                        if (PlayerController.playing) {
+                            var last = withFrameMillis { it }
+                            while (true) {
+                                val now = withFrameMillis { it }
+                                rotation = (rotation +
+                                    (now - last) * 360f / 26000f) % 360f
+                                last = now
+                            }
+                        }
+                    }
+                    val discScale by animateFloatAsState(
+                        if (PlayerController.playing) 1f else 0.94f,
+                        spring(dampingRatio = 0.55f, stiffness = 260f),
+                        label = "disc-scale")
+                    val glow = rememberInfiniteTransition(label = "disc-glow")
+                    val glowAlpha by glow.animateFloat(0.25f, 0.55f,
+                        infiniteRepeatable(tween(1800, easing = FastOutSlowInEasing),
+                            RepeatMode.Reverse), label = "glow")
+                    Box(Modifier.fillMaxWidth(0.80f).aspectRatio(1f)
+                        .graphicsLayer {
+                            scaleX = discScale * 1.07f; scaleY = discScale * 1.07f
+                            alpha = if (PlayerController.playing) glowAlpha else 0.15f
+                        }
+                        .clip(CircleShape)
+                        .background(Brush.radialGradient(
+                            listOf(Violet.copy(alpha = 0.55f), Color.Transparent))))
+                    AnimatedContent(targetState = s.id, label = "cover",
+                        transitionSpec = {
+                            (fadeIn(tween(420)) + scaleIn(
+                                tween(520, easing = FastOutSlowInEasing),
+                                initialScale = 0.82f)).togetherWith(
+                                fadeOut(tween(260)) + scaleOut(
+                                    tween(360, easing = FastOutSlowInEasing),
+                                    targetScale = 1.10f))
+                        }) {
+                        Box(Modifier.fillMaxWidth(0.78f).aspectRatio(1f)
+                            .graphicsLayer {
+                                rotationZ = rotation
+                                scaleX = discScale; scaleY = discScale
+                            }
+                            .clip(CircleShape).background(Card2),
+                            contentAlignment = Alignment.Center) {
+                            if (s.thumb.isNotEmpty())
+                                AsyncImage(s.thumb.replace("w120-h120", "w544-h544"),
+                                    null, Modifier.fillMaxSize(),
+                                    contentScale = ContentScale.Crop)
+                            else Icon(Icons.Filled.MusicNote, null, tint = Violet,
+                                modifier = Modifier.size(90.dp))
+                            Box(Modifier.size(54.dp).clip(CircleShape)
+                                .background(Bg.copy(alpha = 0.88f)),
+                                contentAlignment = Alignment.Center) {
+                                Box(Modifier.size(16.dp).clip(CircleShape)
+                                    .background(Violet))
+                            }
+                        }
                     }
                 }
             }
-            Text(s.title, color = Color.White, fontSize = 22.sp,
-                fontWeight = FontWeight.Bold, maxLines = 2,
-                overflow = TextOverflow.Ellipsis)
-            Text(s.artist, color = Muted, fontSize = 15.sp, maxLines = 1,
-                overflow = TextOverflow.Ellipsis)
+            AnimatedContent(targetState = s.id, label = "player-title",
+                transitionSpec = {
+                    (fadeIn(tween(300)) + slideInVertically(
+                        tween(380, easing = FastOutSlowInEasing)) { it / 2 })
+                        .togetherWith(fadeOut(tween(180)) +
+                            slideOutVertically(tween(240)) { -it / 2 })
+                }) {
+                Column {
+                    Text(s.title, color = Color.White, fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold, maxLines = 2,
+                        overflow = TextOverflow.Ellipsis)
+                    Text(s.artist, color = Muted, fontSize = 15.sp, maxLines = 1,
+                        overflow = TextOverflow.Ellipsis)
+                }
+            }
             PlayerController.error?.let {
                 Text(it, color = Color(0xFFFCA5A5), fontSize = 13.sp,
                     modifier = Modifier.padding(top = 4.dp))
             }
-            var sliderPos by remember(s.id) { mutableStateOf<Float?>(null) }
-            Slider(
-                value = sliderPos ?: if (dur > 0) pos.toFloat() / dur else 0f,
-                onValueChange = { sliderPos = it },
-                onValueChangeFinished = {
-                    sliderPos?.let { if (dur > 0) PlayerController.seekTo((it * dur).toLong()) }
-                    sliderPos = null
-                },
-                colors = SliderDefaults.colors(thumbColor = Color.White,
-                    activeTrackColor = Violet, inactiveTrackColor = Card2),
-                modifier = Modifier.fillMaxWidth())
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(fmtMs(pos), color = Muted, fontSize = 12.sp)
-                Text(fmtMs(dur), color = Muted, fontSize = 12.sp)
-            }
+            Spacer(Modifier.height(10.dp))
+            ProgressBar(pos, dur) { PlayerController.seekTo(it) }
             Row(Modifier.fillMaxWidth().padding(vertical = 6.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically) {
@@ -1159,16 +1600,30 @@ fun PlayerScreen(store: Store, onClose: () -> Unit, say: (String) -> Unit) {
                     Icon(Icons.Filled.SkipPrevious, "anterior", tint = Color.White,
                         modifier = Modifier.size(40.dp))
                 }
+                val playScale by animateFloatAsState(
+                    if (PlayerController.playing) 1.06f else 1f,
+                    spring(dampingRatio = 0.45f, stiffness = 380f), label = "play-scale")
                 FilledIconButton(onClick = { PlayerController.toggle() },
-                    modifier = Modifier.size(72.dp),
+                    modifier = Modifier.size(72.dp).graphicsLayer {
+                        scaleX = playScale; scaleY = playScale },
                     colors = IconButtonDefaults.filledIconButtonColors(
                         containerColor = Violet2, contentColor = Color.White)) {
-                    if (PlayerController.buffering)
-                        CircularProgressIndicator(color = Color.White,
-                            modifier = Modifier.size(32.dp))
-                    else Icon(if (PlayerController.playing) Icons.Filled.Pause
-                        else Icons.Filled.PlayArrow, "tocar/pausar",
-                        modifier = Modifier.size(40.dp))
+                    AnimatedContent(targetState = PlayerController.playing,
+                        label = "play-icon",
+                        transitionSpec = {
+                            (fadeIn(tween(160)) + scaleIn(
+                                spring(dampingRatio = 0.45f, stiffness = 520f),
+                                initialScale = 0.5f)).togetherWith(
+                                fadeOut(tween(120)) +
+                                    scaleOut(tween(120), targetScale = 0.5f))
+                        }) { playing ->
+                        if (PlayerController.buffering)
+                            CircularProgressIndicator(color = Color.White,
+                                modifier = Modifier.size(32.dp))
+                        else Icon(if (playing) Icons.Filled.Pause
+                            else Icons.Filled.PlayArrow, "tocar/pausar",
+                            modifier = Modifier.size(40.dp))
+                    }
                 }
                 IconButton(onClick = { PlayerController.next() },
                     modifier = Modifier.size(56.dp)) {
@@ -1181,9 +1636,14 @@ fun PlayerScreen(store: Store, onClose: () -> Unit, say: (String) -> Unit) {
                         tint = if (PlayerController.repeat > 0) Green else Muted)
                 }
             }
-            Row(Modifier.fillMaxWidth().padding(bottom = 26.dp),
+            Row(Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 14.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly) {
                 val fav = remember(favTick, s.id) { store.isFavorite(s.id) }
+                val favPop = remember { Animatable(1f) }
+                LaunchedEffect(fav) {
+                    if (fav) { favPop.snapTo(1.45f)
+                        favPop.animateTo(1f, spring(dampingRatio = 0.35f, stiffness = 420f)) }
+                }
                 IconButton(onClick = {
                     val now = store.toggleFavorite(s); favTick++
                     say(if (now) "Favoritada" else "Saiu dos favoritos")
@@ -1193,7 +1653,9 @@ fun PlayerScreen(store: Store, onClose: () -> Unit, say: (String) -> Unit) {
                     scope.launch { try { Dimension.sync(store) } catch (e: Exception) {} }
                 }) {
                     Icon(if (fav) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
-                        "favoritar", tint = if (fav) Color(0xFFEC4899) else Color.White)
+                        "favoritar", tint = if (fav) Color(0xFFEC4899) else Color.White,
+                        modifier = Modifier.graphicsLayer {
+                            scaleX = favPop.value; scaleY = favPop.value })
                 }
                 IconButton(onClick = {
                     showLyrics = !showLyrics; if (showLyrics) showQueue = false
@@ -1213,6 +1675,17 @@ fun PlayerScreen(store: Store, onClose: () -> Unit, say: (String) -> Unit) {
                     PlayerController.playList(ctx, listOf(s), 0, radio = true)
                     say("Radio desta musica")
                 }) { Icon(Icons.Filled.Radio, "radio", tint = Color.White) }
+                IconButton(onClick = { showVideo = true }) {
+                    Icon(Icons.Filled.Movie, "ver o clipe", tint = Color.White)
+                }
+                IconButton(onClick = {
+                    canvasOn = !canvasOn
+                    store.setCanvasEnabled(canvasOn)
+                    say(if (canvasOn) "Canvas ligado" else "Canvas desligado")
+                }) {
+                    Icon(Icons.Filled.AutoAwesome, "canvas",
+                        tint = if (canvasOn) Green else Muted)
+                }
                 if (store.isDownloaded(s.id)) {
                     Icon(Icons.Filled.DownloadDone, "baixada", tint = Green,
                         modifier = Modifier.padding(12.dp))
@@ -1231,6 +1704,130 @@ fun PlayerScreen(store: Store, onClose: () -> Unit, say: (String) -> Unit) {
                         } catch (e: Exception) { say(e.message ?: "download falhou") }
                         downloading = null
                     } }) { Icon(Icons.Filled.Download, "baixar", tint = Color.White) }
+                }
+            }
+        AnimatedVisibility(visible = showVideo,
+            enter = fadeIn(tween(300)) + slideInVertically(
+                tween(440, easing = FastOutSlowInEasing)) { it / 3 } +
+                scaleIn(tween(440, easing = FastOutSlowInEasing), initialScale = 0.94f),
+            exit = fadeOut(tween(240)) + slideOutVertically(tween(320)) { it / 3 }) {
+            VideoScreen(store, s, onClose = { showVideo = false }, say = say)
+        }
+        }
+    }
+}
+
+// Botao de video: clipe da musica tocando, resolvido DIRETO do aparelho
+// (igual ao audio) com retry. A musica pausa e volta ao fechar.
+@Composable
+fun VideoScreen(store: Store, song: Song, onClose: () -> Unit, say: (String) -> Unit) {
+    val ctx = LocalContext.current
+    var source by remember { mutableStateOf<VideoSource?>(null) }
+    var failures by remember { mutableStateOf(0) }
+    var loading by remember { mutableStateOf(true) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var buffering by remember { mutableStateOf(true) }
+    val wasPlaying = remember { PlayerController.playing }
+
+    val player = remember {
+        ExoPlayer.Builder(ctx).build().apply { playWhenReady = true }
+    }
+    DisposableEffect(Unit) {
+        if (wasPlaying && PlayerController.playing) PlayerController.toggle()
+        val listener = object : Player.Listener {
+            override fun onPlaybackStateChanged(state: Int) {
+                buffering = state == Player.STATE_BUFFERING
+            }
+            override fun onPlayerError(e: PlaybackException) {
+                if (failures < 5) failures++
+                else { loading = false
+                    error = "Nao consegui tocar o clipe dessa musica" }
+            }
+        }
+        player.addListener(listener)
+        onDispose {
+            player.removeListener(listener)
+            player.release()
+            if (wasPlaying && !PlayerController.playing) PlayerController.toggle()
+        }
+    }
+    // resolve (e re-resolve a cada falha, ate 5x) sem travar a musica
+    LaunchedEffect(failures) {
+        loading = true; error = null
+        val src = Api.resolveDirectVideo(store, song.id)
+        if (src == null) {
+            if (failures < 5) { delay(600); failures++ }
+            else { loading = false; error = "Sem clipe disponivel pra essa musica" }
+        } else {
+            source = src; loading = false
+        }
+    }
+    LaunchedEffect(source) {
+        val src = source ?: return@LaunchedEffect
+        val factory = ProgressiveMediaSource.Factory(DefaultDataSource.Factory(ctx))
+        val videoSource = factory.createMediaSource(MediaItem.fromUri(src.videoUrl))
+        val mediaSource = if (src.audioUrl != null)
+            MergingMediaSource(videoSource,
+                factory.createMediaSource(MediaItem.fromUri(src.audioUrl)))
+            else videoSource
+        player.setMediaSource(mediaSource)
+        player.prepare()
+        player.play()
+    }
+    Box(Modifier.fillMaxSize().background(Color.Black)
+        .statusBarsPadding().navigationBarsPadding()) {
+        AndroidView(factory = { c ->
+            PlayerView(c).apply {
+                this.player = player
+                useController = true
+                setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
+            }
+        }, modifier = Modifier.fillMaxSize())
+        Row(Modifier.fillMaxWidth().padding(top = 14.dp, start = 8.dp, end = 16.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onClose) {
+                Icon(Icons.Filled.KeyboardArrowDown, "fechar video",
+                    tint = Color.White)
+            }
+            Column(Modifier.weight(1f)) {
+                Text(song.title, color = Color.White, fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis)
+                Text(song.artist + (source?.let {
+                    if (it.height > 0) "  ·  " + it.height + "p" else "" } ?: ""),
+                    color = Muted, fontSize = 12.sp, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis)
+            }
+            if (failures > 0 && error == null)
+                Text("Tentando de novo…", color = Muted, fontSize = 12.sp)
+        }
+        AnimatedVisibility(visible = loading || buffering,
+            enter = fadeIn(tween(200)), exit = fadeOut(tween(250)),
+            modifier = Modifier.align(Alignment.Center)) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                CircularProgressIndicator(color = Violet)
+                Spacer(Modifier.height(10.dp))
+                Text(if (loading) "Buscando o clipe…" else "Carregando…",
+                    color = Color.White, fontSize = 13.sp)
+            }
+        }
+        error?.let { msg ->
+            Column(Modifier.align(Alignment.Center).padding(28.dp),
+                horizontalAlignment = Alignment.CenterHorizontally) {
+                Icon(Icons.Filled.Movie, null, tint = Muted,
+                    modifier = Modifier.size(52.dp))
+                Spacer(Modifier.height(12.dp))
+                Text(msg, color = Color.White, fontSize = 16.sp)
+                Text("A musica continua tocando no player.",
+                    color = Muted, fontSize = 13.sp)
+                Spacer(Modifier.height(16.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(onClick = { failures = 0 },
+                        colors = ButtonDefaults.buttonColors(containerColor = Violet2),
+                        shape = RoundedCornerShape(14.dp)) { Text("Tentar de novo") }
+                    OutlinedButton(onClick = onClose, shape = RoundedCornerShape(14.dp)) {
+                        Text("Voltar", color = Color.White)
+                    }
                 }
             }
         }
