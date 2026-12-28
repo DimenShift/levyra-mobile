@@ -3046,10 +3046,16 @@ fun PlayerScreen(store: Store, onClose: () -> Unit, say: (String) -> Unit) {
                                 FilledIconButton(onClick = {
                                     KaraokeScorer.lyricTimes =
                                         lyrics.map { it.timeMs }.filter { it >= 0 }
-                                    if (KaraokeScorer.start(ctx))
-                                        say("Canta! Valendo Dimen")
-                                    else micLauncher.launch(
+                                    val micOk = try {
+                                        ctx.checkSelfPermission(
+                                            android.Manifest.permission.RECORD_AUDIO) ==
+                                            PackageManager.PERMISSION_GRANTED
+                                    } catch (e: Exception) { false }
+                                    if (!micOk) micLauncher.launch(
                                         android.Manifest.permission.RECORD_AUDIO)
+                                    else if (KaraokeScorer.start(ctx))
+                                        say("Canta! Valendo Dimen")
+                                    else say("Nao consegui abrir o microfone")
                                 }, colors = IconButtonDefaults
                                     .filledIconButtonColors(containerColor = cover.accent,
                                         contentColor = Color.White)) {

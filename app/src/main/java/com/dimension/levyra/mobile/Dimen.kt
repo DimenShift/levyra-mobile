@@ -180,80 +180,142 @@ object KaraokeScorer {
     private var record: AudioRecord? = null
     private var job: kotlinx.coroutines.Job? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    var lyricTimes: List<Long> = emptyList()
+    private val lock = Any()
+    @Volatile private var generation = 0
+    @Volatile var lyricTimes: List<Long> = emptyList()
 
-    fun start(ctx: android.content.Context): Boolean {
+    // Nunca derruba o app: qualquer falha do microfone (permissao negada,
+    // mic ocupado, AudioRecord invalido, startRecording recusado pelo
+    // sistema) vira apenas "false" e a tela avisa.
+    fun start(ctx: android.content.Context): Boolean = synchronized(lock) {
         if (active) return true
-        if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO)
-            != PackageManager.PERMISSION_GRANTED) return false
-        val sampleRate = 44100
-        val minBuf = AudioRecord.getMinBufferSize(sampleRate,
-            AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-        if (minBuf <= 0) return false
-        val rec = try {
-            AudioRecord(MediaRecorder.AudioSource.MIC, sampleRate,
-                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
-                maxOf(minBuf, sampleRate / 2))
-        } catch (e: SecurityException) { return false }
-        if (rec.state != AudioRecord.STATE_INITIALIZED) { rec.release(); return false }
-        record = rec
+        val granted = try {
+            ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+        } catch (e: Exception) { false }
+        if (!granted) return false
+        val sources = intArrayOf(
+            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.DEFAULT
+        )
+        val rates = intArrayOf(44100, 48000, 16000)
+        var rec: AudioRecord? = null
+        var sampleRate = 44100
+        outer@ for (rate in rates) {
+            val minBuf = try {
+                AudioRecord.getMinBufferSize(rate,
+                    AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+            } catch (e: Exception) { -1 }
+            if (minBuf <= 0) continue
+            for (source in sources) {
+                val candidate = try {
+                    AudioRecord(source, rate,
+                        AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+                        maxOf(minBuf, rate / 2))
+                } catch (e: Exception) { null } ?: continue
+                val initialized = try {
+                    candidate.state == AudioRecord.STATE_INITIALIZED
+                } catch (e: Exception) { false }
+                if (!initialized) {
+                    try { candidate.release() } catch (e: Exception) {}
+                    continue
+                }
+                val recording = try {
+                    candidate.startRecording()
+                    candidate.recordingState == AudioRecord.RECORDSTATE_RECORDING
+                } catch (e: Exception) { false }
+                if (!recording) {
+                    try { candidate.release() } catch (e: Exception) {}
+                    continue
+                }
+                rec = candidate
+                sampleRate = rate
+                break@outer
+            }
+        }
+        val started = rec ?: return false
+        record = started
         score = 0; combo = 0; secondsSung = 0; level = 0f; singing = false
         active = true
-        rec.startRecording()
+        val myGen = ++generation
+        val rate = sampleRate
         job = scope.launch {
             val buf = ShortArray(2048)
             var lastPitch = 0.0
             var stableFrames = 0
             var sungMs = 0L
-            while (active) {
-                val n = try { rec.read(buf, 0, buf.size) } catch (e: Exception) { -1 }
-                if (n <= 0) { delay(50); continue }
-                var sum = 0.0
-                var crossings = 0
-                for (i in 0 until n) {
-                    val v = buf[i] / 32768.0
-                    sum += v * v
-                    if (i > 0 && (buf[i - 1] < 0) != (buf[i] < 0)) crossings++
+            var errorStreak = 0
+            try {
+                while (active && generation == myGen) {
+                    val n = try { started.read(buf, 0, buf.size) }
+                        catch (e: Exception) { -1 }
+                    if (n <= 0) {
+                        if (++errorStreak > 40) break
+                        delay(50); continue
+                    }
+                    errorStreak = 0
+                    var sum = 0.0
+                    var crossings = 0
+                    for (i in 0 until n) {
+                        val v = buf[i] / 32768.0
+                        sum += v * v
+                        if (i > 0 && (buf[i - 1] < 0) != (buf[i] < 0)) crossings++
+                    }
+                    val rms = sqrt(sum / n)
+                    val db = if (rms > 0) 20 * log10(rms) else -90.0
+                    val voice = db > -38
+                    val pitch = crossings * rate / (2.0 * n)
+                    val pitchOk = pitch in 70.0..1100.0
+                    val stable = pitchOk && lastPitch > 0 &&
+                        abs(pitch - lastPitch) / lastPitch < 0.12
+                    if (stable) stableFrames++ else stableFrames = 0
+                    if (pitchOk) lastPitch = pitch
+                    val frameMs = n * 1000L / rate
+                    if (voice && pitchOk) {
+                        sungMs += frameMs
+                        combo = minOf(50, combo + 1)
+                        var pts = 2 + combo / 10
+                        if (stableFrames >= 3) pts += 2
+                        val pos = try { PlayerController.position() }
+                            catch (e: Exception) { 0L }
+                        if (lyricTimes.any { abs(it - pos) < 2500 }) pts += 1
+                        score += pts
+                    } else {
+                        combo = maxOf(0, combo - 2)
+                    }
+                    secondsSung = (sungMs / 1000).toInt()
+                    singing = voice && pitchOk
+                    level = ((db + 55) / 40).toFloat().coerceIn(0f, 1f)
                 }
-                val rms = sqrt(sum / n)
-                val db = if (rms > 0) 20 * log10(rms) else -90.0
-                val voice = db > -38
-                // altura aproximada por cruzamentos (voz ~80-1000 Hz)
-                val pitch = crossings * sampleRate / (2.0 * n)
-                val pitchOk = pitch in 70.0..1100.0
-                val stable = pitchOk && lastPitch > 0 &&
-                    abs(pitch - lastPitch) / lastPitch < 0.12
-                if (stable) stableFrames++ else stableFrames = 0
-                if (pitchOk) lastPitch = pitch
-                val frameMs = n * 1000L / sampleRate
-                if (voice && pitchOk) {
-                    sungMs += frameMs
-                    combo = minOf(50, combo + 1)
-                    var pts = 2 + combo / 10
-                    if (stableFrames >= 3) pts += 2
-                    // bonus: cantando em cima de uma linha da letra
-                    val pos = PlayerController.position()
-                    if (lyricTimes.any { abs(it - pos) < 2500 }) pts += 1
-                    score += pts
-                } else {
-                    combo = maxOf(0, combo - 2)
+            } catch (e: Exception) {
+                // leitura do microfone falhou: encerra sem derrubar o app
+            } finally {
+                try { started.stop() } catch (e: Exception) {}
+                try { started.release() } catch (e: Exception) {}
+                synchronized(lock) {
+                    if (generation == myGen) {
+                        active = false
+                        singing = false; level = 0f
+                        if (record === started) record = null
+                        job = null
+                    }
                 }
-                secondsSung = (sungMs / 1000).toInt()
-                singing = voice && pitchOk
-                level = ((db + 55) / 40).toFloat().coerceIn(0f, 1f)
             }
         }
-        return true
+        true
     }
 
-    fun stop(): Int {
+    fun stop(): Int = synchronized(lock) {
         active = false
+        generation++
         job?.cancel(); job = null
+        // stop() destrava a leitura; quem libera o AudioRecord e a
+        // coroutine dona dele (finally), pra nao liberar no meio do read.
         try { record?.stop() } catch (e: Exception) {}
-        try { record?.release() } catch (e: Exception) {}
         record = null
         singing = false; level = 0f
-        return score
+        score
     }
 
     fun grade(score: Int): String = when {
