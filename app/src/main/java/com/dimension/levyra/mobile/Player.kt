@@ -222,6 +222,17 @@ object PlayerController {
         private set
     var savedDuration by mutableStateOf(0L)
         private set
+    var speed by mutableStateOf(1f)
+        private set
+    var sleepMinutes by mutableStateOf(0)
+        private set
+    var eqPreset by mutableStateOf("normal")
+        private set
+    var skipSilence by mutableStateOf(false)
+        private set
+    private var equalizer: android.media.audiofx.Equalizer? = null
+    private var bassBoost: android.media.audiofx.BassBoost? = null
+    private var sleepJob: kotlinx.coroutines.Job? = null
     private var saverStarted = false
 
     val current: Song? get() = queue.getOrNull(index)
@@ -270,6 +281,10 @@ object PlayerController {
             }
         })
         player = p
+        eqPreset = store.getString("eqPreset", "normal")
+        skipSilence = store.getString("skipSilence") == "1"
+        p.skipSilenceEnabled = skipSilence
+        applyEq()
         restoreFromDisk()
         if (!saverStarted) {
             saverStarted = true
@@ -296,6 +311,7 @@ object PlayerController {
             store.savePlayback(queue, index, savedPosition, savedDuration,
                 shuffle, repeat, radioMode)
         } catch (e: Exception) { /* salvar e enfeite, nunca quebra */ }
+        WidgetUpdater.updateAll(appContext)
     }
 
     private fun restoreFromDisk() {
@@ -376,9 +392,16 @@ object PlayerController {
         error = null
         val seq = ++playSeq
         store.addHistory(s)
+        try { store.addPlayCount(s) } catch (e: Exception) {}
+        // pre-resolve a proxima: troca de faixa quase sem espera
+        queue.getOrNull(index + 1)?.let { nxt ->
+            if (!store.isDownloaded(nxt.id)) scope.launch {
+                try { Api.resolveDirect(store, nxt.id) } catch (e: Exception) {}
+            }
+        }
         if (radioMode && index >= queue.size - 2) extendRadio(s)
         if (store.isDownloaded(s.id)) {
-            p.setMediaItem(mediaItem(s), resumeMs); p.prepare(); p.play()
+            p.setMediaItem(mediaItem(s), resumeMs); p.prepare(); p.setPlaybackSpeed(speed); p.play()
             saveState(); return
         }
         // Resolve direto do aparelho (IP residencial) antes de tocar;
@@ -386,14 +409,14 @@ object PlayerController {
         buffering = true
         scope.launch {
             var url: String? = null
-            try { url = Api.resolveDirect(store, s.id) } catch (e: Exception) {}
+            try { url = Api.resolveDirect(store, s.id, force = forceResolve) } catch (e: Exception) {}
             if (url == null) {
                 try { Api.bridgeReady(s.id) } catch (e: Exception) {}
                 url = Api.streamUrl(s.id)
             }
             if (seq != playSeq || current?.id != s.id) return@launch
             p.setMediaItem(mediaItem(s, url), resumeMs)
-            p.prepare()
+            p.prepare(); p.setPlaybackSpeed(speed)
             p.play()
             saveState()
         }
@@ -408,13 +431,40 @@ object PlayerController {
         }
     }
 
+    var adPlaying = false
+        private set
+
+    // Audio do anuncio Dimension no player principal (sem mexer na fila)
+    fun playAdAudio(ad: DimensionAd) {
+        val p = player ?: return
+        adPlaying = true
+        val item = MediaItem.Builder().setUri(android.net.Uri.parse(ad.audioUrl))
+            .setMediaId("ad:" + ad.id)
+            .setMediaMetadata(MediaMetadata.Builder()
+                .setTitle(ad.app + " — anuncio Dimension")
+                .setArtist(ad.title).setIsPlayable(true).build())
+            .build()
+        p.setMediaItem(item); p.prepare(); p.play()
+    }
+
+    fun onAdFinished() {
+        if (adPlaying) {
+            adPlaying = false
+            try { player?.pause() } catch (e: Exception) {}
+            playing = false
+        }
+    }
+
     private fun onEnded() {
+        if (adPlaying) { Ads.finish(); return }
         retries = 0
         when {
             repeat == 2 -> startCurrent()
             index + 1 < queue.size -> { index++; startCurrent() }
             repeat == 1 && queue.isNotEmpty() -> { index = 0; startCurrent() }
             radioMode -> current?.let { extendRadio(it) }
+            // playlist acabou: anuncio Dimension aleatorio (se ligado)
+            Ads.maybePlay(store) -> { /* anuncio tocando */ }
             else -> playing = false
         }
     }
@@ -431,7 +481,21 @@ object PlayerController {
             }
             return
         }
-        if (p.isPlaying) { p.pause(); saveState() } else { startService(); p.play() }
+        if (p.isPlaying) { p.pause(); saveState() } else {
+            startService(); Skins.playSound(store); fadeInVolume(); p.play() }
+    }
+    private fun fadeInVolume() {
+        val p = player ?: return
+        scope.launch {
+            try {
+                p.volume = 0.25f
+                for (i in 1..6) {
+                    kotlinx.coroutines.delay(90)
+                    p.volume = 0.25f + i * 0.125f
+                }
+                p.volume = 1f
+            } catch (e: Exception) { try { p.volume = 1f } catch (_: Exception) {} }
+        }
     }
     fun next() {
         retries = 0; savedPosition = 0; savedDuration = 0
@@ -461,6 +525,92 @@ object PlayerController {
         val q = queue.toMutableList(); q.add(index + 1, s); queue = q
     }
     fun toggleShuffle() { shuffle = !shuffle }
+    fun setSkipSilence(on: Boolean) {
+        skipSilence = on
+        store.putString("skipSilence", if (on) "1" else "0")
+        try { player?.skipSilenceEnabled = on } catch (e: Exception) {}
+    }
+    fun setEqPreset(preset: String) {
+        eqPreset = preset
+        store.putString("eqPreset", preset)
+        applyEq()
+    }
+    private fun applyEq() {
+        val p = player ?: return
+        try {
+            val session = p.audioSessionId
+            if (session == 0) return
+            if (equalizer == null) {
+                equalizer = android.media.audiofx.Equalizer(0, session)
+                bassBoost = android.media.audiofx.BassBoost(0, session)
+            }
+            val eq = equalizer ?: return
+            val bands = eq.numberOfBands.toInt()
+            val range = eq.bandLevelRange
+            val max = range[1].toInt(); val min = range[0].toInt()
+            // curva por preset (fracao do maximo, grave -> agudo)
+            val curve = when (eqPreset) {
+                "grave" -> listOf(0.9f, 0.7f, 0.2f, 0f, 0.2f)
+                "agudo" -> listOf(0f, 0.1f, 0.3f, 0.7f, 0.9f)
+                "voz" -> listOf(-0.3f, 0.2f, 0.8f, 0.6f, 0.1f)
+                "festa" -> listOf(0.9f, 0.5f, 0f, 0.5f, 0.8f)
+                "suave" -> listOf(0.3f, 0.2f, 0.1f, 0.2f, 0.3f)
+                else -> listOf(0f, 0f, 0f, 0f, 0f)
+            }
+            eq.enabled = eqPreset != "normal"
+            for (b in 0 until bands) {
+                val f = curve.getOrElse(
+                    if (bands <= 1) 0 else b * (curve.size - 1) / (bands - 1)) { 0f }
+                val level = (f * if (f >= 0) max else -min).toInt()
+                    .coerceIn(min, max).toShort()
+                eq.setBandLevel(b.toShort(), level)
+            }
+            bassBoost?.let { bb ->
+                bb.enabled = eqPreset in listOf("grave", "festa")
+                if (bb.strengthSupported)
+                    bb.setStrength(if (eqPreset == "festa") 700 else 550)
+            }
+        } catch (e: Exception) { /* equalizador e enfeite */ }
+    }
+    fun setSpeed(v: Float) {
+        speed = v
+        try { player?.setPlaybackSpeed(v) } catch (e: Exception) {}
+    }
+    fun setSleepTimer(minutes: Int) {
+        sleepMinutes = minutes
+        sleepJob?.cancel(); sleepJob = null
+        if (minutes > 0) {
+            sleepJob = scope.launch {
+                kotlinx.coroutines.delay(minutes * 60_000L)
+                try { player?.pause() } catch (e: Exception) {}
+                playing = false; sleepMinutes = 0; saveState()
+            }
+        }
+    }
+    fun removeFromQueue(i: Int) {
+        if (i !in queue.indices) return
+        val q = queue.toMutableList(); q.removeAt(i); queue = q
+        if (q.isEmpty()) { index = -1; playing = false; return }
+        if (i < index) index--
+        else if (i == index) {
+            index = index.coerceAtMost(q.size - 1)
+            savedPosition = 0; savedDuration = 0; retries = 0
+            startCurrent()
+        }
+        saveState()
+    }
+    fun moveInQueue(from: Int, to: Int) {
+        if (from !in queue.indices || to !in queue.indices || from == to) return
+        val q = queue.toMutableList()
+        val item = q.removeAt(from); q.add(to, item); queue = q
+        index = when {
+            index == from -> to
+            from < index && to >= index -> index - 1
+            from > index && to <= index -> index + 1
+            else -> index
+        }
+        saveState()
+    }
     fun cycleRepeat() { repeat = (repeat + 1) % 3 }
     fun position(): Long =
         player?.takeIf { it.mediaItemCount > 0 }?.currentPosition ?: savedPosition

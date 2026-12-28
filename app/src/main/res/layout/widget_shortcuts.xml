@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_root" android:layout_width="match_parent"
+    android:layout_height="match_parent" android:orientation="vertical"
+    android:background="@drawable/widget_bg" android:padding="14dp">
+    <TextView android:id="@+id/widget_title" android:layout_width="match_parent"
+        android:layout_height="wrap_content" android:text="Levyra"
+        android:textColor="#FFFFFF" android:textSize="16sp" android:textStyle="bold"
+        android:maxLines="1" android:ellipsize="end" />
+    <TextView android:id="@+id/widget_artist" android:layout_width="match_parent"
+        android:layout_height="wrap_content" android:text="Atalhos rapidos"
+        android:textColor="#B8AED6" android:textSize="12sp"
+        android:maxLines="1" android:ellipsize="end" />
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:orientation="horizontal" android:layout_marginTop="10dp">
+        <TextView android:id="@+id/widget_home" android:layout_width="0dp" android:layout_weight="1"
+            android:layout_height="wrap_content" android:text="Inicio" android:gravity="center"
+            android:textColor="#FFFFFF" android:background="@drawable/widget_cover_bg"
+            android:padding="10dp" />
+        <TextView android:id="@+id/widget_search" android:layout_width="0dp" android:layout_weight="1"
+            android:layout_height="wrap_content" android:text="Buscar" android:gravity="center"
+            android:textColor="#FFFFFF" android:background="@drawable/widget_cover_bg"
+            android:padding="10dp" android:layout_marginStart="8dp" />
+    </LinearLayout>
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:orientation="horizontal" android:layout_marginTop="8dp">
+        <TextView android:id="@+id/widget_fav" android:layout_width="0dp" android:layout_weight="1"
+            android:layout_height="wrap_content" android:text="Biblioteca" android:gravity="center"
+            android:textColor="#FFFFFF" android:background="@drawable/widget_cover_bg"
+            android:padding="10dp" />
+        <TextView android:id="@+id/widget_party" android:layout_width="0dp" android:layout_weight="1"
+            android:layout_height="wrap_content" android:text="Festa" android:gravity="center"
+            android:textColor="#FFFFFF" android:background="@drawable/widget_cover_bg"
+            android:padding="10dp" android:layout_marginStart="8dp" />
+    </LinearLayout>
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:orientation="horizontal" android:gravity="center" android:layout_marginTop="8dp">
+        <ImageView android:id="@+id/widget_cover" android:layout_width="1dp"
+            android:layout_height="1dp" android:visibility="invisible" android:contentDescription="Capa" />
+        <ImageButton android:id="@+id/widget_prev" android:layout_width="42dp"
+            android:layout_height="42dp" android:background="?android:attr/selectableItemBackgroundBorderless"
+            android:src="@drawable/ic_notif_prev" android:contentDescription="Anterior" />
+        <ImageButton android:id="@+id/widget_play" android:layout_width="48dp"
+            android:layout_height="48dp" android:background="?android:attr/selectableItemBackgroundBorderless"
+            android:src="@drawable/ic_notif_play" android:contentDescription="Tocar" />
+        <ImageButton android:id="@+id/widget_next" android:layout_width="42dp"
+            android:layout_height="42dp" android:background="?android:attr/selectableItemBackgroundBorderless"
+            android:src="@drawable/ic_notif_next" android:contentDescription="Proxima" />
+    </LinearLayout>
+</LinearLayout>

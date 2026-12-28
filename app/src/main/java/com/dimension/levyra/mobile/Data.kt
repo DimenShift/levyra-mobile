@@ -3,15 +3,23 @@ package com.dimension.levyra.mobile
 import android.content.Context
 import android.content.SharedPreferences
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.RandomAccessFile
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 
-// Levyra mobile 1.2.0 — usa a mesma ponte (levyra-ponte) e a mesma
+// Levyra mobile 1.3.0 — usa a mesma ponte (levyra-ponte) e a mesma
 // conta Dimension (Supabase levyra_sync) das TVs, entao favoritos,
 // historico, perfis e login do YouTube sincronizam entre aparelhos.
 
@@ -41,10 +49,15 @@ data class LibItem(
 
 data class Profile(val id: String, val name: String, val color: String)
 
+// Playlist local (criada no aparelho, por perfil)
+data class LocalPlaylist(val id: String, val name: String, val songs: List<Song>)
+
 // Clipe da musica (botao de video): url de video + audio separado quando
 // so ha formato adaptativo (junta os dois no player).
 data class VideoSource(val videoUrl: String, val audioUrl: String? = null,
-                       val height: Int = 0)
+                       val height: Int = 0, val width: Int = 0)
+
+data class AudioSource(val url: String, val contentLength: Long = 0)
 
 
 fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
@@ -241,6 +254,104 @@ class Store(ctx: Context) {
         else try { JSONObject(raw) } catch (e: Exception) { null }
     }
 
+    // ---- estilo do player ----
+    fun playerStyle(): String = getString("playerStyle", "aurora")
+    fun setPlayerStyle(v: String) = putString("playerStyle", v)
+    fun miniStyle(): String = getString("miniStyle", "aurora")
+    fun setMiniStyle(v: String) = putString("miniStyle", v)
+    fun adsEnabled(): Boolean = getString("adsEnabled", "1") != "0"
+    fun setAdsEnabled(on: Boolean) = putString("adsEnabled", if (on) "1" else "0")
+    fun adsManifestUrl(): String =
+        getString("adsManifestUrl", DEFAULT_ADS_MANIFEST).ifEmpty { DEFAULT_ADS_MANIFEST }
+    fun setAdsManifestUrl(v: String) = putString("adsManifestUrl", v.trim())
+    fun libraryGrid(): Boolean = getString("libraryGrid", "1") != "0"
+    fun setLibraryGrid(on: Boolean) = putString("libraryGrid", if (on) "1" else "0")
+
+    // ---- playlists locais ----
+    fun localPlaylists(): List<LocalPlaylist> {
+        val raw = getString(pk("levyraPlaylists"))
+        if (raw.isEmpty()) return emptyList()
+        return try {
+            val arr = JSONArray(raw); val out = ArrayList<LocalPlaylist>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                out.add(LocalPlaylist(o.optString("id"), o.optString("name"),
+                    songsOf(o.optJSONArray("songs"))))
+            }
+            out.filter { it.id.isNotEmpty() && it.name.isNotEmpty() }
+        } catch (e: Exception) { emptyList() }
+    }
+    fun saveLocalPlaylists(list: List<LocalPlaylist>) {
+        val arr = JSONArray()
+        list.forEach { pl ->
+            val songs = JSONArray(); pl.songs.forEach { songs.put(it.toJson()) }
+            arr.put(JSONObject().put("id", pl.id).put("name", pl.name)
+                .put("songs", songs))
+        }
+        putString(pk("levyraPlaylists"), arr.toString())
+    }
+    fun createPlaylist(name: String, first: Song? = null): LocalPlaylist {
+        val pl = LocalPlaylist("pl" + System.currentTimeMillis().toString(36),
+            name.trim(), if (first != null) listOf(first) else emptyList())
+        saveLocalPlaylists(localPlaylists() + pl)
+        return pl
+    }
+    fun addToPlaylist(playlistId: String, song: Song): Boolean {
+        val list = localPlaylists().map { pl ->
+            if (pl.id == playlistId && pl.songs.none { it.id == song.id })
+                pl.copy(songs = pl.songs + song) else pl
+        }
+        saveLocalPlaylists(list)
+        return list.firstOrNull { it.id == playlistId }
+            ?.songs?.any { it.id == song.id } == true
+    }
+    fun removeFromPlaylist(playlistId: String, songId: String) {
+        saveLocalPlaylists(localPlaylists().map { pl ->
+            if (pl.id == playlistId)
+                pl.copy(songs = pl.songs.filter { it.id != songId }) else pl
+        })
+    }
+    fun deletePlaylist(playlistId: String) {
+        saveLocalPlaylists(localPlaylists().filter { it.id != playlistId })
+    }
+    fun renamePlaylist(playlistId: String, name: String) {
+        saveLocalPlaylists(localPlaylists().map { pl ->
+            if (pl.id == playlistId) pl.copy(name = name.trim()) else pl
+        })
+    }
+
+    // ---- estatisticas: quantas vezes cada musica tocou ----
+    fun addPlayCount(song: Song) {
+        val now = System.currentTimeMillis()
+        val lastId = getString("lastCountedId")
+        val lastAt = getString("lastCountedAt").toLongOrNull() ?: 0L
+        if (lastId == song.id && now - lastAt < 15000) return
+        putString("lastCountedId", song.id); putString("lastCountedAt", now.toString())
+        val raw = getString(pk("levyraPlayCounts"))
+        val obj = try { JSONObject(raw.ifEmpty { "{}" }) } catch (e: Exception) { JSONObject() }
+        val entry = obj.optJSONObject(song.id) ?: JSONObject()
+        entry.put("song", song.toJson())
+        entry.put("count", entry.optInt("count", 0) + 1)
+        entry.put("last", now)
+        obj.put(song.id, entry)
+        putString(pk("levyraPlayCounts"), obj.toString())
+    }
+    fun topSongs(limit: Int = 10): List<Pair<Song, Int>> {
+        val raw = getString(pk("levyraPlayCounts"))
+        if (raw.isEmpty()) return emptyList()
+        return try {
+            val obj = JSONObject(raw); val out = ArrayList<Pair<Song, Int>>()
+            obj.keys().forEach { k ->
+                val e = obj.optJSONObject(k) ?: return@forEach
+                val song = e.optJSONObject("song")?.let { Song.from(it) }
+                if (song != null && song.id.isNotEmpty())
+                    out.add(song to e.optInt("count", 0))
+            }
+            out.sortedByDescending { it.second }.take(limit)
+        } catch (e: Exception) { emptyList() }
+    }
+    fun totalPlays(): Int = topSongs(1000).sumOf { it.second }
+
     // ---- Canvas visual (arte animada local, SEM videoclipe) ----
     fun canvasEnabled(): Boolean = getString("canvasEnabled", "1") != "0"
     fun setCanvasEnabled(on: Boolean) = putString("canvasEnabled", if (on) "1" else "0")
@@ -280,7 +391,18 @@ object Api {
     // (LOGIN_REQUIRED/UNPLAYABLE -> 502). Direto do POCO nao tem
     // bot-check. VISIONOS sequencial reaproveitando visitorData.
     private const val YT_KEY = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"
-    suspend fun resolveDirect(store: Store, id: String): String? =
+
+    // Caches curtos: tocar, baixar e abrir o clipe reaproveitam a mesma
+    // resolucao em vez de resolver de novo (URL do googlevideo vale horas).
+    private val audioCache = mutableMapOf<String, Pair<Long, AudioSource>>()
+    private val videoCache = mutableMapOf<String, Pair<Long, VideoSource>>()
+    private val clipCache = mutableMapOf<String, Song>()
+    private val audioMutex = Mutex()
+    private val videoMutex = Mutex()
+    private const val CACHE_TTL_MS = 30 * 60 * 1000L
+
+    // Chamada InnerTube direta do aparelho; devolve a resposta OK ou null.
+    private suspend fun innertubePlayer(store: Store, id: String): JSONObject? =
         withContext(Dispatchers.IO) {
             var visitor = store.getString("levyraVisitor")
             for (round in 0 until 4) {
@@ -298,7 +420,7 @@ object Api {
                     val c = URL("https://www.youtube.com/youtubei/v1/player?key=" +
                         YT_KEY + "&prettyPrint=false").openConnection() as HttpURLConnection
                     c.requestMethod = "POST"; c.doOutput = true
-                    c.connectTimeout = 15000; c.readTimeout = 20000
+                    c.connectTimeout = 8000; c.readTimeout = 12000
                     c.setRequestProperty("Content-Type", "application/json")
                     c.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
                     if (c.responseCode !in 200..299) continue
@@ -307,95 +429,136 @@ object Api {
                     if (vd.isNotEmpty() && vd != visitor) {
                         visitor = vd; store.putString("levyraVisitor", vd)
                     }
-                    val status = d.optJSONObject("playabilityStatus")?.optString("status")
-                    if (status == "OK") {
-                        val fmts = d.optJSONObject("streamingData")
-                            ?.optJSONArray("adaptiveFormats") ?: JSONArray()
-                        var best: String? = null; var bestScore = -1L
-                        for (i in 0 until fmts.length()) {
-                            val f = fmts.optJSONObject(i) ?: continue
-                            val mime = f.optString("mimeType"); val url = f.optString("url")
-                            if (url.isEmpty() || !mime.startsWith("audio/")) continue
-                            val score = f.optLong("bitrate") +
-                                if (mime.startsWith("audio/mp4")) 1000000L else 0L
-                            if (score > bestScore) { bestScore = score; best = url }
-                        }
-                        if (best != null) return@withContext best
-                    }
+                    if (d.optJSONObject("playabilityStatus")?.optString("status") == "OK")
+                        return@withContext d
                 } catch (e: Exception) { /* proxima rodada */ }
             }
             null
         }
 
-    // Video (clipe) DIRETO do aparelho, igual ao audio: VISIONOS
-    // sequencial com visitorData. Prefere muxed mp4 (video+audio juntos,
-    // 360-720p); senao adaptativo video/mp4 <=720p + melhor audio/mp4.
-    suspend fun resolveDirectVideo(store: Store, id: String): VideoSource? =
-        withContext(Dispatchers.IO) {
-            var visitor = store.getString("levyraVisitor")
-            for (round in 0 until 4) {
-                try {
-                    val client = JSONObject()
-                        .put("clientName", "VISIONOS").put("clientVersion", "0.1")
-                        .put("deviceMake", "Apple").put("deviceModel", "RealityDevice14,1")
-                        .put("osName", "visionOS").put("osVersion", "1.3.21O771")
-                        .put("hl", "pt").put("gl", "BR")
-                    if (visitor.isNotEmpty()) client.put("visitorData", visitor)
-                    val body = JSONObject()
-                        .put("context", JSONObject().put("client", client))
-                        .put("videoId", id).put("racyCheckOk", true)
-                        .put("contentCheckOk", true)
-                    val c = URL("https://www.youtube.com/youtubei/v1/player?key=" +
-                        YT_KEY + "&prettyPrint=false").openConnection() as HttpURLConnection
-                    c.requestMethod = "POST"; c.doOutput = true
-                    c.connectTimeout = 15000; c.readTimeout = 20000
-                    c.setRequestProperty("Content-Type", "application/json")
-                    c.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-                    if (c.responseCode !in 200..299) continue
-                    val d = JSONObject(c.inputStream.bufferedReader().readText())
-                    val vd = d.optJSONObject("responseContext")?.optString("visitorData") ?: ""
-                    if (vd.isNotEmpty() && vd != visitor) {
-                        visitor = vd; store.putString("levyraVisitor", vd)
-                    }
-                    if (d.optJSONObject("playabilityStatus")?.optString("status") != "OK")
-                        continue
-                    val sd = d.optJSONObject("streamingData") ?: continue
-                    // 1) muxed (formats): video+audio num arquivo so
-                    val muxed = sd.optJSONArray("formats") ?: JSONArray()
-                    var bestMuxed: VideoSource? = null
-                    for (i in 0 until muxed.length()) {
-                        val f = muxed.optJSONObject(i) ?: continue
-                        val mime = f.optString("mimeType"); val url = f.optString("url")
-                        val h = f.optInt("height")
-                        if (url.isEmpty() || !mime.startsWith("video/mp4")) continue
-                        if (h in 240..720 &&
-                            (bestMuxed == null || h > bestMuxed.height))
-                            bestMuxed = VideoSource(url, null, h)
-                    }
-                    if (bestMuxed != null) return@withContext bestMuxed
-                    // 2) adaptativo: video/mp4 + audio/mp4 separados
-                    val fmts = sd.optJSONArray("adaptiveFormats") ?: JSONArray()
-                    var bestVideo: VideoSource? = null
-                    var bestAudio: String? = null; var bestAudioBr = -1L
-                    for (i in 0 until fmts.length()) {
-                        val f = fmts.optJSONObject(i) ?: continue
-                        val mime = f.optString("mimeType"); val url = f.optString("url")
-                        if (url.isEmpty()) continue
-                        if (mime.startsWith("video/mp4")) {
-                            val h = f.optInt("height")
-                            if (h in 240..720 &&
-                                (bestVideo == null || h > bestVideo.height))
-                                bestVideo = VideoSource(url, null, h)
-                        } else if (mime.startsWith("audio/mp4")) {
-                            val br = f.optLong("bitrate")
-                            if (br > bestAudioBr) { bestAudioBr = br; bestAudio = url }
-                        }
-                    }
-                    if (bestVideo != null && bestAudio != null)
-                        return@withContext bestVideo.copy(audioUrl = bestAudio)
-                } catch (e: Exception) { /* proxima rodada */ }
+    suspend fun resolveDirectAudio(store: Store, id: String,
+                                   force: Boolean = false): AudioSource? =
+        audioMutex.withLock {
+            val hit = audioCache[id]
+            if (!force && hit != null &&
+                System.currentTimeMillis() - hit.first < CACHE_TTL_MS)
+                return@withLock hit.second
+            val d = innertubePlayer(store, id) ?: return@withLock null
+            val fmts = d.optJSONObject("streamingData")
+                ?.optJSONArray("adaptiveFormats") ?: JSONArray()
+            var best: AudioSource? = null; var bestScore = -1L
+            for (i in 0 until fmts.length()) {
+                val f = fmts.optJSONObject(i) ?: continue
+                val mime = f.optString("mimeType"); val url = f.optString("url")
+                if (url.isEmpty() || !mime.startsWith("audio/")) continue
+                val score = f.optLong("bitrate") +
+                    if (mime.startsWith("audio/mp4")) 1000000L else 0L
+                if (score > bestScore) {
+                    bestScore = score
+                    best = AudioSource(url, f.optString("contentLength").toLongOrNull() ?: 0L)
+                }
             }
-            null
+            if (best != null) audioCache[id] = System.currentTimeMillis() to best
+            best
+        }
+
+    suspend fun resolveDirect(store: Store, id: String,
+                              force: Boolean = false): String? =
+        resolveDirectAudio(store, id, force)?.url
+
+    // Acha o CLIPE oficial da musica. O id da faixa do YouTube Music e
+    // um video de foto estatica (capa parada); o clipe de verdade e
+    // outro video. A ponte busca na aba Videos e pontua (titulo igual,
+    // canal do artista, "oficial", duracao parecida), igual a TV.
+    suspend fun findClip(store: Store, song: Song): Song? = videoMutex.withLock {
+        clipCache[song.id]?.let { return@withLock it }
+        val savedId = store.getString("clipId:" + song.id)
+        if (savedId.isNotEmpty()) {
+            val saved = Song(savedId,
+                store.getString("clipTitle:" + song.id).ifEmpty { song.title },
+                store.getString("clipArtist:" + song.id).ifEmpty { song.artist })
+            clipCache[song.id] = saved
+            return@withLock saved
+        }
+        var clip: Song? = null
+        for (attempt in 0 until 2) {
+            try {
+                val d = httpJson("$BRIDGE/video-find?title=" + enc(song.title) +
+                    "&artist=" + enc(song.artist) + "&id=" + enc(song.id) +
+                    "&duration=" + enc(song.duration))
+                val v = d.optJSONObject("video")
+                if (v != null && v.optString("kind") == "video" &&
+                    v.optString("id").isNotEmpty()) {
+                    clip = Song.from(v)
+                    break
+                }
+            } catch (e: Exception) { /* tenta de novo */ }
+        }
+        if (clip != null) {
+            clipCache[song.id] = clip
+            store.putString("clipId:" + song.id, clip.id)
+            store.putString("clipTitle:" + song.id, clip.title)
+            store.putString("clipArtist:" + song.id, clip.artist)
+        }
+        clip
+    }
+
+    // Pre-busca em segundo plano (chamado pelo player depois que a
+    // musica comeca): tocar no botao de video abre quase na hora.
+    suspend fun prefetchVideo(store: Store, song: Song) {
+        try {
+            val clip = findClip(store, song) ?: return
+            resolveDirectVideo(store, clip.id)
+        } catch (e: Exception) { /* pre-busca e opcional */ }
+    }
+
+    // Video (clipe) DIRETO do aparelho, igual ao audio. Prefere muxed
+    // mp4 (video+audio juntos, 360-720p); senao adaptativo video/mp4
+    // <=720p + melhor audio/mp4. Guarda largura/altura pra proporcao.
+    suspend fun resolveDirectVideo(store: Store, id: String,
+                                   force: Boolean = false): VideoSource? =
+        videoMutex.withLock {
+            val hit = videoCache[id]
+            if (!force && hit != null &&
+                System.currentTimeMillis() - hit.first < CACHE_TTL_MS)
+                return@withLock hit.second
+            val d = innertubePlayer(store, id) ?: return@withLock null
+            val sd = d.optJSONObject("streamingData") ?: return@withLock null
+            var result: VideoSource? = null
+            // 1) muxed (formats): video+audio num arquivo so
+            val muxed = sd.optJSONArray("formats") ?: JSONArray()
+            for (i in 0 until muxed.length()) {
+                val f = muxed.optJSONObject(i) ?: continue
+                val mime = f.optString("mimeType"); val url = f.optString("url")
+                val h = f.optInt("height"); val w = f.optInt("width")
+                if (url.isEmpty() || !mime.startsWith("video/mp4")) continue
+                if (h in 240..720 && (result == null || h > result.height))
+                    result = VideoSource(url, null, h, w)
+            }
+            // 2) adaptativo: video/mp4 + audio/mp4 separados
+            if (result == null) {
+                val fmts = sd.optJSONArray("adaptiveFormats") ?: JSONArray()
+                var bestVideo: VideoSource? = null
+                var bestAudio: String? = null; var bestAudioBr = -1L
+                for (i in 0 until fmts.length()) {
+                    val f = fmts.optJSONObject(i) ?: continue
+                    val mime = f.optString("mimeType"); val url = f.optString("url")
+                    if (url.isEmpty()) continue
+                    if (mime.startsWith("video/mp4")) {
+                        val h = f.optInt("height"); val w = f.optInt("width")
+                        if (h in 240..720 &&
+                            (bestVideo == null || h > bestVideo.height))
+                            bestVideo = VideoSource(url, null, h, w)
+                    } else if (mime.startsWith("audio/mp4")) {
+                        val br = f.optLong("bitrate")
+                        if (br > bestAudioBr) { bestAudioBr = br; bestAudio = url }
+                    }
+                }
+                if (bestVideo != null && bestAudio != null)
+                    result = bestVideo.copy(audioUrl = bestAudio)
+            }
+            if (result != null) videoCache[id] = System.currentTimeMillis() to result
+            result
         }
 
     // Sonda a ponte ate ela responder 2xx (ela falha ~50% por vez;
@@ -405,7 +568,7 @@ object Api {
             repeat(tries) {
                 try {
                     val c = URL(streamUrl(id)).openConnection() as HttpURLConnection
-                    c.connectTimeout = 15000; c.readTimeout = 20000
+                    c.connectTimeout = 10000; c.readTimeout = 15000
                     c.setRequestProperty("Range", "bytes=0-1023")
                     val code = c.responseCode
                     try { c.inputStream?.close() } catch (e: Exception) {}
@@ -416,40 +579,169 @@ object Api {
             false
         }
 
-    suspend fun downloadTo(store: Store, s: Song, dest: File, onProgress: (Int) -> Unit) =
-        withContext(Dispatchers.IO) {
-            // direto do aparelho primeiro; ponte como reserva (com retry,
-            // ela responde 502 em ~metade das tentativas)
-            var c: HttpURLConnection? = null
-            val direct = resolveDirect(store, s.id)
-            val urls = listOfNotNull(direct) + List(6) { streamUrl(s.id) }
-            for (u in urls) {
-                try {
-                    val conn = URL(u).openConnection() as HttpURLConnection
-                    conn.connectTimeout = 20000; conn.readTimeout = 60000
-                    conn.setRequestProperty("User-Agent", "LevyraMobile/1.1")
-                    if (conn.responseCode in 200..299) { c = conn; break }
-                    conn.disconnect()
-                } catch (e: Exception) { /* proxima */ }
+    private class RangeUnsupported : Exception()
+
+    private fun openConn(url: String, range: String? = null): HttpURLConnection {
+        val c = URL(url).openConnection() as HttpURLConnection
+        c.connectTimeout = 10000; c.readTimeout = 30000
+        c.setRequestProperty("User-Agent", "LevyraMobile/1.2")
+        if (range != null) c.setRequestProperty("Range", range)
+        return c
+    }
+
+    // Download em pedacos de 512 KB com 4 conexoes em paralelo: uma
+    // conexao so no googlevideo e estrangulada (demorava uma eternidade);
+    // em pedacos com Range baixa na velocidade da rede. Progresso real
+    // pelo tamanho conhecido do formato.
+    private suspend fun downloadChunked(src: AudioSource, tmp: File,
+                                        onProgress: (Int) -> Unit) {
+        var total = src.contentLength
+        if (total <= 0) {
+            // sonda 1 byte pra descobrir o tamanho total
+            val probe = openConn(src.url, "bytes=0-0")
+            val code = probe.responseCode
+            val cr = probe.getHeaderField("Content-Range") ?: ""
+            try { probe.inputStream?.close() } catch (e: Exception) {}
+            probe.disconnect()
+            if (code == 200) throw RangeUnsupported()
+            if (code != 206) throw Exception("download falhou ($code)")
+            total = cr.substringAfterLast('/').toLongOrNull() ?: 0L
+            if (total <= 0) throw RangeUnsupported()
+        }
+        val chunkSize = 512 * 1024L
+        val chunkCount = ((total + chunkSize - 1) / chunkSize).toInt()
+        val next = AtomicInteger(0)
+        val done = AtomicLong(0)
+        var lastPct = -1
+        fun report() {
+            val pct = (done.get() * 100 / total).toInt().coerceIn(0, 100)
+            synchronized(onProgress) {
+                if (pct != lastPct) { lastPct = pct; onProgress(pct) }
             }
-            if (c == null) throw Exception("download falhou (sem stream)")
-            val total = c.contentLengthLong
-            val tmp = File(dest.parentFile, dest.name + ".part")
-            c.inputStream.use { input ->
-                tmp.outputStream().use { out ->
-                    val buf = ByteArray(64 * 1024); var done = 0L; var lastPct = -1
-                    while (true) {
-                        val n = input.read(buf); if (n < 0) break
-                        out.write(buf, 0, n); done += n
-                        if (total > 0) {
-                            val pct = (done * 100 / total).toInt()
-                            if (pct != lastPct) { lastPct = pct; onProgress(pct) }
+        }
+        val raf = RandomAccessFile(tmp, "rw")
+        try {
+            raf.setLength(total)
+            coroutineScope {
+                val workers = minOf(4, chunkCount)
+                (0 until workers).map {
+                    async(Dispatchers.IO) {
+                        while (true) {
+                            val idx = next.getAndIncrement()
+                            if (idx >= chunkCount) break
+                            val start = idx * chunkSize
+                            val end = minOf(total - 1, start + chunkSize - 1)
+                            val want = (end - start + 1).toInt()
+                            var data: ByteArray? = null
+                            var lastError: Exception? = null
+                            for (tryNo in 0 until 3) {
+                                try {
+                                    val c = openConn(src.url, "bytes=$start-$end")
+                                    val code = c.responseCode
+                                    if (code == 200) {
+                                        c.disconnect(); throw RangeUnsupported()
+                                    }
+                                    if (code != 206) {
+                                        c.disconnect()
+                                        throw Exception("download falhou ($code)")
+                                    }
+                                    val buf = ByteArray(want)
+                                    var read = 0
+                                    c.inputStream.use { input ->
+                                        while (read < want) {
+                                            val n = input.read(buf, read, want - read)
+                                            if (n < 0) break
+                                            read += n
+                                        }
+                                    }
+                                    if (read != want)
+                                        throw Exception("pedaco incompleto")
+                                    data = buf
+                                    break
+                                } catch (e: RangeUnsupported) { throw e }
+                                catch (e: Exception) { lastError = e }
+                            }
+                            val bytes = data ?: throw (lastError
+                                ?: Exception("download falhou"))
+                            synchronized(raf) {
+                                raf.seek(start); raf.write(bytes)
+                            }
+                            done.addAndGet(want.toLong())
+                            report()
                         }
+                    }
+                }.awaitAll()
+            }
+        } finally {
+            try { raf.close() } catch (e: Exception) {}
+        }
+        if (tmp.length() != total) throw Exception("arquivo incompleto")
+        onProgress(100)
+    }
+
+    // Reserva pra servidor sem Range: uma conexao, progresso pelo total.
+    private fun downloadSingle(src: AudioSource, tmp: File,
+                               onProgress: (Int) -> Unit) {
+        val c = openConn(src.url)
+        if (c.responseCode !in 200..299) {
+            c.disconnect(); throw Exception("download falhou (${c.responseCode})")
+        }
+        val total = if (src.contentLength > 0) src.contentLength
+            else c.contentLengthLong
+        c.inputStream.use { input ->
+            tmp.outputStream().use { out ->
+                val buf = ByteArray(128 * 1024); var done = 0L; var lastPct = -1
+                while (true) {
+                    val n = input.read(buf); if (n < 0) break
+                    out.write(buf, 0, n); done += n
+                    if (total > 0) {
+                        val pct = (done * 100 / total).toInt().coerceIn(0, 100)
+                        if (pct != lastPct) { lastPct = pct; onProgress(pct) }
                     }
                 }
             }
+        }
+        onProgress(100)
+    }
+
+    suspend fun downloadTo(store: Store, s: Song, dest: File, onProgress: (Int) -> Unit) =
+        withContext(Dispatchers.IO) {
+            onProgress(0)
+            val tmp = File(dest.parentFile, dest.name + ".part")
+            // direto do aparelho (reaproveita a resolucao de quem esta
+            // tocando), ponte de reserva, direto de novo se a URL venceu
+            val attempts: List<suspend () -> AudioSource?> = listOf(
+                { resolveDirectAudio(store, s.id) },
+                { AudioSource(streamUrl(s.id)) },
+                { resolveDirectAudio(store, s.id, force = true) },
+                { AudioSource(streamUrl(s.id)) }
+            )
+            var lastError: Exception? = null
+            var ok = false
+            for (attempt in attempts) {
+                val src = try { attempt() } catch (e: Exception) { null } ?: continue
+                try {
+                    tmp.delete()
+                    try {
+                        downloadChunked(src, tmp, onProgress)
+                    } catch (e: RangeUnsupported) {
+                        tmp.delete()
+                        downloadSingle(src, tmp, onProgress)
+                    }
+                    ok = true
+                    break
+                } catch (e: Exception) {
+                    lastError = e
+                    tmp.delete()
+                    onProgress(0)
+                }
+            }
+            if (!ok) throw (lastError ?: Exception("download falhou (sem stream)"))
             if (tmp.length() < 10000) { tmp.delete(); throw Exception("arquivo vazio") }
-            dest.delete(); tmp.renameTo(dest)
+            dest.delete()
+            if (!tmp.renameTo(dest)) {
+                tmp.copyTo(dest, overwrite = true); tmp.delete()
+            }
         }
 
     // ---- YouTube (conta) via ponte ----
@@ -619,6 +911,28 @@ object Dimension {
                 }
             }
         }
+        // Dimen: extrato por perfil, uniao por id (outros apps Dimension
+        // leem/escrevem o mesmo documento dimen:<perfil>)
+        for (pr in store.profiles()) {
+            val remoteDimen = remote["dimen:" + pr.id]
+            val remoteLedger = remoteDimen?.optJSONArray("ledger")
+            if (remoteLedger != null && remoteLedger.length() > 0) {
+                val localRaw = store.profileString("dimenLedger", pr.id)
+                val localArr = try { JSONArray(localRaw.ifEmpty { "[]" }) }
+                    catch (e: Exception) { JSONArray() }
+                val seen = HashSet<String>()
+                val merged = JSONArray()
+                for (i in 0 until localArr.length()) {
+                    val o = localArr.optJSONObject(i) ?: continue
+                    if (seen.add(o.optString("id"))) merged.put(o)
+                }
+                for (i in 0 until remoteLedger.length()) {
+                    val o = remoteLedger.optJSONObject(i) ?: continue
+                    if (seen.add(o.optString("id"))) merged.put(o)
+                }
+                store.putProfileString("dimenLedger", merged.toString(), pr.id)
+            }
+        }
         // sobe o estado local (merge ja feito)
         val upserts = JSONArray()
         fun upsert(docId: String, data: JSONObject) {
@@ -648,6 +962,17 @@ object Dimension {
                 if (v.isNotEmpty()) secret.put(key, v)
             }
             if (secret.length() > 0) upsert("secret:" + pr.id, secret)
+            val ledgerRaw = store.profileString("dimenLedger", pr.id)
+            if (ledgerRaw.isNotEmpty() && ledgerRaw != "[]") {
+                val ledgerArr = try { JSONArray(ledgerRaw) }
+                    catch (e: Exception) { JSONArray() }
+                var bal = 0
+                for (i in 0 until ledgerArr.length())
+                    bal += ledgerArr.optJSONObject(i)?.optInt("delta") ?: 0
+                upsert("dimen:" + pr.id, JSONObject()
+                    .put("balance", bal).put("ledger", ledgerArr)
+                    .put("currency", "Dimen").put("version", 1))
+            }
         }
         withContext(Dispatchers.IO) {
             val c = URL("$SUPABASE_URL/rest/v1/levyra_sync?on_conflict=owner,doc_id")

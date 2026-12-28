@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="widget_now_playing_desc">Musica tocando agora, com capa e controles</string>
+    <string name="widget_controls_desc">Controles rapidos: anterior, tocar/pausar, proxima</string>
+    <string name="widget_shortcuts_desc">Atalhos do Levyra e controles</string>
+</resources>

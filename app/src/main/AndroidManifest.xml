@@ -6,6 +6,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
 
     <application
         android:name=".LevyraApp"
@@ -19,7 +21,7 @@
         <activity
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|keyboardHidden"
-            android:exported="true"
+            android:exported="true" android:launchMode="singleTop"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -34,5 +36,39 @@
                 <action android:name="androidx.media3.session.MediaSessionService" />
             </intent-filter>
         </service>
+
+        <receiver android:name=".NowPlayingWidget" android:exported="true"
+            android:label="Levyra — tocando agora">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.dimension.levyra.mobile.WIDGET_TOGGLE" />
+                <action android:name="com.dimension.levyra.mobile.WIDGET_NEXT" />
+                <action android:name="com.dimension.levyra.mobile.WIDGET_PREV" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider"
+                android:resource="@xml/widget_now_playing_info" />
+        </receiver>
+        <receiver android:name=".ControlsWidget" android:exported="true"
+            android:label="Levyra — controles">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.dimension.levyra.mobile.WIDGET_TOGGLE" />
+                <action android:name="com.dimension.levyra.mobile.WIDGET_NEXT" />
+                <action android:name="com.dimension.levyra.mobile.WIDGET_PREV" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider"
+                android:resource="@xml/widget_controls_info" />
+        </receiver>
+        <receiver android:name=".ShortcutsWidget" android:exported="true"
+            android:label="Levyra — atalhos">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.dimension.levyra.mobile.WIDGET_TOGGLE" />
+                <action android:name="com.dimension.levyra.mobile.WIDGET_NEXT" />
+                <action android:name="com.dimension.levyra.mobile.WIDGET_PREV" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider"
+                android:resource="@xml/widget_shortcuts_info" />
+        </receiver>
     </application>
 </manifest>
