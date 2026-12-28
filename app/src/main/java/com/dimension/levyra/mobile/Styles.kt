@@ -643,7 +643,7 @@ fun PlayerOptionsDialog(store: Store, song: Song, say: (String) -> Unit,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf(0.75f, 1f, 1.25f, 1.5f, 2f).forEach { v ->
                         FilterChip(selected = PlayerController.speed == v,
-                            onClick = { PlayerController.setSpeed(v)
+                            onClick = { PlayerController.applySpeed(v)
                                 say("Velocidade ${v}x") },
                             label = { Text("${v}x") },
                             colors = FilterChipDefaults.filterChipColors(
@@ -658,7 +658,7 @@ fun PlayerOptionsDialog(store: Store, song: Song, say: (String) -> Unit,
                     listOf("normal" to "Normal", "grave" to "Grave",
                         "festa" to "Festa").forEach { (id, label) ->
                         FilterChip(selected = PlayerController.eqPreset == id,
-                            onClick = { PlayerController.setEqPreset(id)
+                            onClick = { PlayerController.applyEqPreset(id)
                                 say("Equalizador: $label") },
                             label = { Text(label) },
                             colors = FilterChipDefaults.filterChipColors(
@@ -672,7 +672,7 @@ fun PlayerOptionsDialog(store: Store, song: Song, say: (String) -> Unit,
                     listOf("agudo" to "Agudo", "voz" to "Voz",
                         "suave" to "Suave").forEach { (id, label) ->
                         FilterChip(selected = PlayerController.eqPreset == id,
-                            onClick = { PlayerController.setEqPreset(id)
+                            onClick = { PlayerController.applyEqPreset(id)
                                 say("Equalizador: $label") },
                             label = { Text(label) },
                             colors = FilterChipDefaults.filterChipColors(
@@ -690,7 +690,7 @@ fun PlayerOptionsDialog(store: Store, song: Song, say: (String) -> Unit,
                             color = Muted, fontSize = 12.sp)
                     }
                     Switch(checked = PlayerController.skipSilence,
-                        onCheckedChange = { PlayerController.setSkipSilence(it) },
+                        onCheckedChange = { PlayerController.applySkipSilence(it) },
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = Color.White,
                             checkedTrackColor = Violet2))

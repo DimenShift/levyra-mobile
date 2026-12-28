@@ -614,12 +614,12 @@ object PlayerController {
         val q = queue.toMutableList(); q.add(index + 1, s); queue = q
     }
     fun toggleShuffle() { shuffle = !shuffle }
-    fun setSkipSilence(on: Boolean) {
+    fun applySkipSilence(on: Boolean) {
         skipSilence = on
         store.putString("skipSilence", if (on) "1" else "0")
         try { player?.skipSilenceEnabled = on } catch (e: Exception) {}
     }
-    fun setEqPreset(preset: String) {
+    fun applyEqPreset(preset: String) {
         eqPreset = preset
         store.putString("eqPreset", preset)
         applyEq()
@@ -661,7 +661,7 @@ object PlayerController {
             }
         } catch (e: Exception) { /* equalizador e enfeite */ }
     }
-    fun setSpeed(v: Float) {
+    fun applySpeed(v: Float) {
         speed = v
         try { player?.setPlaybackSpeed(v) } catch (e: Exception) {}
     }
