@@ -33,7 +33,9 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -67,6 +69,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
@@ -97,6 +100,19 @@ val Violet2 = Color(0xFF7C3AED)
 val Green = Color(0xFF4ADE80)
 val Muted = Color(0xFFB8AED6)
 
+// Abrir a pagina do artista de qualquer lugar (player, mini player,
+// linhas, cards, busca, biblioteca) sem passar callback por tudo.
+// Tocar no nome do artista abre a pagina dele — nunca pula a musica.
+data class ArtistRef(val browseId: String, val name: String, val thumb: String = "")
+val LocalOpenArtist = compositionLocalOf<((ArtistRef) -> Unit)?> { null }
+val LocalOpenCollection = compositionLocalOf<((LibItem) -> Unit)?> { null }
+
+// Nome do artista limpo (a ponte as vezes manda "Artista, Titulo")
+fun artistNameOf(s: Song): String =
+    s.artist.substringBefore(",").trim().ifEmpty { s.artist }
+fun artistRefOf(s: Song): ArtistRef =
+    ArtistRef(s.artistId, artistNameOf(s), s.thumb)
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -108,7 +124,7 @@ class MainActivity : ComponentActivity() {
         val store = Store(this)
         handleWidgetIntent(intent, store)
         PlayerController.ensure(this)
-        setContent { LevyraTheme { App(store) } }
+        setContent { LevyraTheme { SplashAnimada { App(store) } } }
     }
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -132,6 +148,49 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         PlayerController.saveState()
         super.onPause()
+    }
+}
+
+@Composable
+fun SplashAnimada(content: @Composable () -> Unit) {
+    var mostrar by remember { mutableStateOf(true) }
+    val escala = remember { Animatable(0.6f) }
+    val alfa = remember { Animatable(0f) }
+    LaunchedEffect(Unit) {
+        alfa.animateTo(1f, tween(350))
+        escala.animateTo(1.08f, spring(dampingRatio = 0.45f, stiffness = 120f))
+        escala.animateTo(1f, tween(220))
+        delay(650)
+        alfa.animateTo(0f, tween(380))
+        mostrar = false
+    }
+    Box(Modifier.fillMaxSize()) {
+        content()
+        if (mostrar) {
+            Box(
+                Modifier.fillMaxSize().background(
+                    Brush.verticalGradient(listOf(Color(0xFF1B1E4B), Color(0xFF0D0A2E)))
+                ),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Image(
+                        painter = painterResource(R.drawable.splash_logo),
+                        contentDescription = "Levyra",
+                        modifier = Modifier.size(170.dp).graphicsLayer {
+                            scaleX = escala.value; scaleY = escala.value; alpha = alfa.value
+                        }
+                    )
+                    Spacer(Modifier.height(18.dp))
+                    Text(
+                        "Levyra",
+                        color = Color.White.copy(alpha = alfa.value),
+                        fontSize = 30.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -200,6 +259,16 @@ fun App(store: Store) {
     }
     var profileTick by remember { mutableStateOf(0) }
     var partyCode by remember { mutableStateOf(store.getString("partyCode")) }
+    // pilha de paginas: artista e album/playlist por cima das abas
+    var artistStack by remember { mutableStateOf<List<ArtistRef>>(emptyList()) }
+    var collection by remember { mutableStateOf<LibItem?>(null) }
+    fun openArtist(ref: ArtistRef) {
+        showPlayer = false
+        if (artistStack.lastOrNull()?.browseId != ref.browseId ||
+            ref.browseId.isEmpty())
+            artistStack = artistStack + ref
+    }
+    fun openCollection(item: LibItem) { showPlayer = false; collection = item }
 
     fun say(msg: String) { toast = msg }
     LaunchedEffect(toast) { if (toast != null) { delay(3200); toast = null } }
@@ -210,6 +279,9 @@ fun App(store: Store) {
         }
     }
 
+    CompositionLocalProvider(
+        LocalOpenArtist provides { ref: ArtistRef -> openArtist(ref) },
+        LocalOpenCollection provides { item: LibItem -> openCollection(item) }) {
     Box(Modifier.fillMaxSize().background(
         Brush.verticalGradient(listOf(Color(0xFF1E0A3C), Bg, Bg)))) {
         Column(Modifier.fillMaxSize().statusBarsPadding()) {
@@ -225,7 +297,7 @@ fun App(store: Store) {
                     }, label = "tab-transition") { currentTab ->
                     when (currentTab) {
                         0 -> HomeScreen(store, profileTick, ::say, { tab = it }, { showPlayer = true })
-                        1 -> SearchScreen(store, partyCode, ::say)
+                        1 -> SearchScreen(store, partyCode, profileTick, ::say)
                         2 -> LibraryScreen(store, profileTick, ::say)
                         3 -> PartyScreen(store, partyCode, { partyCode = it
                             store.putString("partyCode", it) }, ::say)
@@ -266,6 +338,34 @@ fun App(store: Store) {
             }
         }
         AnimatedVisibility(
+            visible = artistStack.isNotEmpty(),
+            enter = fadeIn(tween(240)) + slideInHorizontally(
+                tween(380, easing = FastOutSlowInEasing)) { it / 3 },
+            exit = fadeOut(tween(200)) + slideOutHorizontally(
+                tween(300, easing = FastOutSlowInEasing)) { it / 3 }) {
+            artistStack.lastOrNull()?.let { ref ->
+                key(ref.browseId + ref.name) {
+                    ArtistScreen(store, ref,
+                        onBack = { artistStack = artistStack.dropLast(1) },
+                        onOpenPlayer = { showPlayer = true }, say = ::say)
+                }
+            }
+        }
+        AnimatedVisibility(
+            visible = collection != null,
+            enter = fadeIn(tween(240)) + slideInHorizontally(
+                tween(380, easing = FastOutSlowInEasing)) { it / 3 },
+            exit = fadeOut(tween(200)) + slideOutHorizontally(
+                tween(300, easing = FastOutSlowInEasing)) { it / 3 }) {
+            collection?.let { item ->
+                key(item.browseId + item.playlistId + item.title) {
+                    CollectionScreen(store, item,
+                        onBack = { collection = null },
+                        onOpenPlayer = { showPlayer = true }, say = ::say)
+                }
+            }
+        }
+        AnimatedVisibility(
             visible = showPlayer,
             enter = fadeIn(tween(260)) + slideInVertically(
                 tween(460, easing = FastOutSlowInEasing)) { it } +
@@ -289,6 +389,7 @@ fun App(store: Store) {
                     color = Color.White, fontSize = 14.sp)
             }
         }
+    }
     }
 }
 
@@ -343,8 +444,19 @@ fun SongRow(store: Store, s: Song, onPlay: () -> Unit, say: (String) -> Unit,
             Text(s.title, color = titleColor,
                 fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
                 maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 15.sp)
-            Text(s.artist + if (s.duration.isNotEmpty()) "  ·  " + s.duration else "",
-                color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 13.sp)
+            // nome do artista abre a pagina dele (nao toca/pula a musica)
+            val openArtist = LocalOpenArtist.current
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(artistNameOf(s), color = Muted, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis, fontSize = 13.sp,
+                    modifier = Modifier.clip(RoundedCornerShape(6.dp))
+                        .clickable(enabled = openArtist != null) {
+                            openArtist?.invoke(artistRefOf(s)) }
+                        .padding(vertical = 2.dp))
+                if (s.duration.isNotEmpty())
+                    Text("  ·  " + s.duration, color = Muted, maxLines = 1,
+                        fontSize = 13.sp)
+            }
         }
         AnimatedVisibility(visible = isCurrent && PlayerController.playing,
             enter = fadeIn(tween(220)) + scaleIn(tween(280), initialScale = 0.7f),
@@ -500,23 +612,36 @@ fun SongRow(store: Store, s: Song, onPlay: () -> Unit, say: (String) -> Unit,
 fun HomeScreen(store: Store, profileTick: Int, say: (String) -> Unit,
                onGoTab: (Int) -> Unit = {}, onOpenPlayer: () -> Unit = {}) {
     val ctx = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var shelves by remember { mutableStateOf<List<Pair<String, List<Song>>>>(emptyList()) }
-    var loading by remember { mutableStateOf(true) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var mood by remember { mutableStateOf<String?>(null) }
-    var moodSongs by remember { mutableStateOf<List<Song>>(emptyList()) }
-    var moodLoading by remember { mutableStateOf(false) }
-    val history = remember(profileTick) { store.history() }
-    val favorites = remember(profileTick) { store.favorites() }
-    val downloads = remember(profileTick) { store.downloads() }
-    val top = remember(profileTick) { store.topSongs(10) }
-    val playlists = remember(profileTick) { store.localPlaylists() }
-    LaunchedEffect(Unit) {
+    val pr = store.activeProfile()
+    // Regra da home: so o que a pessoa logada gosta, por perfil.
+    // Fontes independentes: conta Dimension/aparelho deste perfil
+    // (favoritos, historico, playlists, top) e YouTube conectado
+    // deste perfil (home-auth). Nada generico, nada de outro perfil:
+    // trocar de perfil limpa e recarrega tudo daqui.
+    val history = remember(pr.id, profileTick) { store.history() }
+    val favorites = remember(pr.id, profileTick) { store.favorites() }
+    val downloads = remember(pr.id, profileTick) { store.downloads() }
+    val top = remember(pr.id, profileTick) { store.topSongs(10) }
+    val playlists = remember(pr.id, profileTick) { store.localPlaylists() }
+    val ytConnected = remember(pr.id, profileTick) { store.ytAuth() != null }
+    var ytShelves by remember(pr.id) {
+        mutableStateOf<List<HomeShelf>>(emptyList()) }
+    var ytLoading by remember(pr.id) { mutableStateOf(false) }
+    var ytError by remember(pr.id) { mutableStateOf<String?>(null) }
+    LaunchedEffect(pr.id, profileTick) {
         val won = Dimen.checkAchievements(store)
         if (won.isNotEmpty()) say("Conquista Dimen: " + won.first())
-        try { shelves = Api.home() } catch (e: Exception) { error = e.message }
-        loading = false
+        ytShelves = emptyList(); ytError = null
+        if (store.ytAuth() != null) {
+            ytLoading = true
+            try { ytShelves = Api.homeAuth(store) }
+            catch (e: Exception) {
+                ytError = if (e is ApiException && e.status == 401)
+                    "Sessao do YouTube caiu — entra de novo em Conta"
+                    else e.message
+            }
+            ytLoading = false
+        }
     }
     val hour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
     val greeting = when (hour) {
@@ -525,28 +650,22 @@ fun HomeScreen(store: Store, profileTick: Int, say: (String) -> Unit,
         in 18..23 -> "Boa noite"
         else -> "Madrugada de musica"
     }
-    val pr = store.activeProfile()
-    // Mix do dia: deterministico por data, mistura favoritos/historico/em alta
+    // Mix do dia: deterministico por data e perfil, so com musicas
+    // que este perfil ja favoritou/ouviu/baixou/colocou em playlist
     val daySeed = java.util.Calendar.getInstance().let {
         it.get(java.util.Calendar.YEAR) * 1000 + it.get(java.util.Calendar.DAY_OF_YEAR) }
-    val allKnown = (favorites + history + shelves.flatMap { it.second })
-        .distinctBy { it.id }
-    val dailyMix = remember(allKnown.size, daySeed) {
-        allKnown.shuffled(kotlin.random.Random(daySeed.toLong())).take(25) }
-    val quickPicks = (history + favorites + shelves.firstOrNull()?.second.orEmpty())
-        .distinctBy { it.id }.take(8)
-    val artists = allKnown.groupBy { it.artist.substringBefore(",").trim() }
+    val allKnown = (favorites + history + top.map { it.first } + downloads +
+        playlists.flatMap { it.songs }).distinctBy { it.id }
+    val dailyMix = remember(pr.id, allKnown.size, daySeed) {
+        allKnown.shuffled(kotlin.random.Random(
+            daySeed.toLong() + pr.id.hashCode())).take(25) }
+    val quickPicks = (history + favorites).distinctBy { it.id }.take(8)
+    val artists = allKnown.groupBy { artistNameOf(it) }
         .entries.filter { it.key.isNotEmpty() }
         .sortedByDescending { it.value.size }.take(10)
-    val moods = listOf(
-        "Treino" to "musica treino academia animada",
-        "Foco" to "lofi foco estudo",
-        "Festa" to "funk festa animado",
-        "Relaxar" to "musica relaxante acustico",
-        "Sofrencia" to "sofrencia sertanejo",
-        "Anos 2000" to "hits anos 2000 brasil",
-        "Games" to "musica de games remix",
-        "Dormir" to "piano relaxante dormir")
+    val openArtist = LocalOpenArtist.current
+    val openCollection = LocalOpenCollection.current
+    val hasPersonal = allKnown.isNotEmpty() || playlists.isNotEmpty()
 
     LazyColumn(Modifier.fillMaxSize()) {
         item {
@@ -563,7 +682,7 @@ fun HomeScreen(store: Store, profileTick: Int, say: (String) -> Unit,
                     Column(Modifier.weight(1f)) {
                         GlowingName(store, "$greeting, ${pr.name}" +
                             if (Skins.founderBadge(store)) " ★" else "", 24)
-                        Text("Feito pra ti no Levyra", fontSize = 13.sp, color = Muted)
+                        Text("So o que tu gosta, ${pr.name}", fontSize = 13.sp, color = Muted)
                     }
                     DimenChip(store) { onGoTab(4) }
                     IconButton(onClick = { onGoTab(1) }) {
@@ -573,45 +692,6 @@ fun HomeScreen(store: Store, profileTick: Int, say: (String) -> Unit,
                         Icon(Icons.Filled.Settings, "conta", tint = Color.White)
                     }
                 }
-            }
-            // chips de humor (estilo YT Music)
-            Row(Modifier.horizontalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                moods.forEach { (label, query) ->
-                    val chipScale by animateFloatAsState(
-                        if (mood == label) 1.08f else 1f,
-                        spring(dampingRatio = 0.55f, stiffness = 420f), label = "mood")
-                    FilterChip(selected = mood == label,
-                        modifier = Modifier.graphicsLayer {
-                            scaleX = chipScale; scaleY = chipScale },
-                        onClick = {
-                            if (mood == label) { mood = null; moodSongs = emptyList() }
-                            else {
-                                mood = label; moodLoading = true
-                                scope.launch {
-                                    try { moodSongs = Api.search(query).first }
-                                    catch (e: Exception) { say(e.message ?: "busca falhou") }
-                                    moodLoading = false
-                                }
-                            }
-                        }, label = { Text(label) },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = Color.White,
-                            selectedLabelColor = Color.Black,
-                            containerColor = Card2, labelColor = Color.White))
-                }
-            }
-        }
-        if (mood != null) {
-            item { SectionTitle("Pra $mood") }
-            if (moodLoading) item {
-                Box(Modifier.fillMaxWidth().padding(30.dp), Alignment.Center) {
-                    CircularProgressIndicator(color = Violet) }
-            }
-            itemsIndexed(moodSongs) { i, s ->
-                SongRow(store, s, { PlayerController.playList(ctx, moodSongs, i) },
-                    say, animIndex = i)
             }
         }
         // continuar ouvindo / tocando agora
@@ -632,8 +712,13 @@ fun HomeScreen(store: Store, profileTick: Int, say: (String) -> Unit,
                                 Text(cur.title, color = Color.White, fontSize = 16.sp,
                                     fontWeight = FontWeight.Bold, maxLines = 1,
                                     overflow = TextOverflow.Ellipsis)
-                                Text(cur.artist, color = Muted, fontSize = 13.sp,
-                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(artistNameOf(cur), color = Muted,
+                                    fontSize = 13.sp, maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.clip(RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            openArtist?.invoke(artistRefOf(cur)) }
+                                        .padding(vertical = 2.dp))
                             }
                             if (PlayerController.playing) PlayingBars()
                             IconButton(onClick = { PlayerController.toggle() }) {
@@ -768,8 +853,12 @@ fun HomeScreen(store: Store, profileTick: Int, say: (String) -> Unit,
                             Spacer(Modifier.height(6.dp))
                             Text(s.title, color = Color.White, fontSize = 13.sp,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(s.artist, color = Muted, fontSize = 12.sp,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(artistNameOf(s), color = Muted, fontSize = 12.sp,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.clip(RoundedCornerShape(6.dp))
+                                    .clickable {
+                                        openArtist?.invoke(artistRefOf(s)) }
+                                    .padding(vertical = 2.dp))
                         }
                         }
                     }
@@ -784,7 +873,11 @@ fun HomeScreen(store: Store, profileTick: Int, say: (String) -> Unit,
                     itemsIndexed(artists) { i, (name, songs) ->
                         EnterAnim(i) {
                             Column(Modifier.width(84.dp).clickable {
-                                PlayerController.playList(ctx, songs, 0) },
+                                // abre a pagina do artista
+                                val refSong = songs.firstOrNull {
+                                    it.artistId.isNotEmpty() } ?: songs[0]
+                                openArtist?.invoke(ArtistRef(
+                                    refSong.artistId, name, refSong.thumb)) },
                                 horizontalAlignment = Alignment.CenterHorizontally) {
                                 Box(Modifier.size(80.dp).clip(CircleShape)
                                     .border(2.dp, Violet, CircleShape)) {
@@ -818,19 +911,101 @@ fun HomeScreen(store: Store, profileTick: Int, say: (String) -> Unit,
                 }
             }
         }
-        if (loading) item {
-            Box(Modifier.fillMaxWidth().padding(40.dp), Alignment.Center) {
-                CircularProgressIndicator(color = Violet)
+        // Do YouTube conectado DESTE perfil (home personalizada da
+        // conta dele). Sem login, sem prateleira generica no lugar.
+        if (ytConnected) {
+            item { SectionTitle("Do teu YouTube") }
+            if (ytLoading) item {
+                Box(Modifier.fillMaxWidth().padding(36.dp), Alignment.Center) {
+                    CircularProgressIndicator(color = Violet)
+                }
+            }
+            ytError?.let { item {
+                Text(it, color = Muted, modifier = Modifier.padding(
+                    horizontal = 20.dp, vertical = 6.dp), fontSize = 13.sp)
+            } }
+            ytShelves.forEach { shelf ->
+                item { SectionTitle(shelf.name) }
+                itemsIndexed(shelf.songs) { i, s ->
+                    SongRow(store, s,
+                        { PlayerController.playList(ctx, shelf.songs, i) },
+                        say, animIndex = i)
+                }
+                if (shelf.items.isNotEmpty()) item {
+                    LazyRow(contentPadding = PaddingValues(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        itemsIndexed(shelf.items) { i, a ->
+                            EnterAnim(i) {
+                                val isArtist = a.browseId.startsWith("UC") ||
+                                    a.browseId.startsWith("MPLA")
+                                Column(Modifier.width(132.dp).clickable {
+                                    if (isArtist) openArtist?.invoke(
+                                        ArtistRef(a.browseId, a.title, a.thumb))
+                                    else openCollection?.invoke(a)
+                                },
+                                    horizontalAlignment =
+                                        if (isArtist) Alignment.CenterHorizontally
+                                        else Alignment.Start) {
+                                    if (isArtist)
+                                        Box(Modifier.size(110.dp).clip(CircleShape)
+                                            .border(2.dp, Violet, CircleShape)) {
+                                            Thumb(a.thumb, 110, 55) }
+                                    else Thumb(a.thumb, 132, 16)
+                                    Spacer(Modifier.height(6.dp))
+                                    Text(a.title, color = Color.White,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold, maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis)
+                                    Text(a.subtitle, color = Muted,
+                                        fontSize = 12.sp, maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
-        error?.let { item {
-            Text("Nao consegui carregar: $it", color = Muted,
-                modifier = Modifier.padding(20.dp))
-        } }
-        shelves.forEach { (name, songs) ->
-            item { SectionTitle(name) }
-            itemsIndexed(songs) { i, s ->
-                SongRow(store, s, { PlayerController.playList(ctx, songs, i) }, say, animIndex = i)
+        if (!hasPersonal && ytShelves.isEmpty() && !ytLoading) {
+            item {
+                Surface(Modifier.padding(horizontal = 16.dp, vertical = 14.dp)
+                    .clip(RoundedCornerShape(22.dp)),
+                    shape = RoundedCornerShape(22.dp), color = Card) {
+                    Column(Modifier.padding(20.dp)) {
+                        Text("A home de ${pr.name} ta vazia por enquanto",
+                            color = Color.White, fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold)
+                        Spacer(Modifier.height(6.dp))
+                        Text("Aqui so aparece o que tu gosta: conecta o " +
+                            "YouTube deste perfil e/ou entra na conta " +
+                            "Dimension na aba Conta. Ou busca uma musica " +
+                            "e favorita pra comecar.",
+                            color = Muted, fontSize = 13.sp)
+                        Spacer(Modifier.height(14.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Button(onClick = { onGoTab(4) },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = Violet2),
+                                shape = RoundedCornerShape(999.dp)) {
+                                Text("Conectar na Conta")
+                            }
+                            OutlinedButton(onClick = { onGoTab(1) },
+                                shape = RoundedCornerShape(999.dp),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    contentColor = Color.White)) {
+                                Text("Buscar musica")
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (!ytConnected) {
+            item {
+                Text("Conecta o YouTube de ${pr.name} na Conta pra home " +
+                    "ganhar as prateleiras da tua conta tambem.",
+                    color = Muted, fontSize = 12.sp,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)
+                        .clickable { onGoTab(4) })
             }
         }
         item { Spacer(Modifier.height(24.dp)) }
@@ -870,7 +1045,8 @@ fun SectionTitle(t: String) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SearchScreen(store: Store, partyCode: String, say: (String) -> Unit) {
+fun SearchScreen(store: Store, partyCode: String, profileTick: Int,
+                 say: (String) -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var q by remember { mutableStateOf("") }
@@ -879,7 +1055,11 @@ fun SearchScreen(store: Store, partyCode: String, say: (String) -> Unit) {
     var albums by remember { mutableStateOf<List<LibItem>>(emptyList()) }
     var loading by remember { mutableStateOf(false) }
     var searched by remember { mutableStateOf(false) }
-    var recents by remember { mutableStateOf(store.recentSearches()) }
+    // buscas recentes sao do perfil ativo (trocar de perfil troca)
+    var recents by remember(profileTick) {
+        mutableStateOf(store.recentSearches()) }
+    val openArtist = LocalOpenArtist.current
+    val openCollection = LocalOpenCollection.current
     var filter by remember { mutableStateOf("tudo") }
     fun doSearch(query: String) {
         if (query.isBlank()) return
@@ -964,7 +1144,9 @@ fun SearchScreen(store: Store, partyCode: String, say: (String) -> Unit) {
             if (artists.isNotEmpty() && filter in listOf("tudo", "artistas")) {
                 item { SectionTitle("Artistas") }
                 itemsIndexed(artists) { i, a ->
-                    EnterAnim(i) { Row(Modifier.fillMaxWidth().clickable { doSearch(a.title) }
+                    // resultado de artista abre a pagina dele
+                    EnterAnim(i) { Row(Modifier.fillMaxWidth().clickable {
+                        openArtist?.invoke(ArtistRef(a.browseId, a.title, a.thumb)) }
                         .padding(horizontal = 16.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically) {
                         Box(Modifier.size(52.dp).clip(CircleShape)) { Thumb(a.thumb, 52, 26) }
@@ -979,7 +1161,8 @@ fun SearchScreen(store: Store, partyCode: String, say: (String) -> Unit) {
             if (albums.isNotEmpty() && filter in listOf("tudo", "albuns")) {
                 item { SectionTitle("Albuns") }
                 itemsIndexed(albums) { i, a ->
-                    EnterAnim(i) { Row(Modifier.fillMaxWidth().clickable { doSearch(a.title + " " + a.subtitle) }
+                    EnterAnim(i) { Row(Modifier.fillMaxWidth().clickable {
+                        openCollection?.invoke(a) }
                         .padding(horizontal = 16.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically) {
                         Thumb(a.thumb)
@@ -1042,8 +1225,13 @@ fun SongCard(store: Store, s: Song, onPlay: () -> Unit, say: (String) -> Unit,
             Text(s.title, color = if (isCurrent) Green else Color.White,
                 fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 2,
                 overflow = TextOverflow.Ellipsis)
-            Text(s.artist, color = Muted, fontSize = 12.sp, maxLines = 1,
-                overflow = TextOverflow.Ellipsis)
+            val openArtist = LocalOpenArtist.current
+            Text(artistNameOf(s), color = Muted, fontSize = 12.sp, maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.clip(RoundedCornerShape(6.dp))
+                    .clickable(enabled = openArtist != null) {
+                        openArtist?.invoke(artistRefOf(s)) }
+                    .padding(vertical = 2.dp))
             if (s.duration.isNotEmpty())
                 Text(s.duration, color = Muted.copy(alpha = 0.75f), fontSize = 11.sp)
         }
@@ -1066,6 +1254,12 @@ fun LibraryScreen(store: Store, profileTick: Int, say: (String) -> Unit) {
     var newPlaylist by remember { mutableStateOf("") }
     var openedPlaylist by remember { mutableStateOf<LocalPlaylist?>(null) }
     val logged = store.ytAuth() != null
+    val openArtist = LocalOpenArtist.current
+    // trocar de perfil limpa a biblioteca: nada do perfil anterior
+    LaunchedEffect(profileTick) {
+        section = "favoritos"; libSongs = emptyList(); libItems = emptyList()
+        openedTitle = null; openedPlaylist = null; loading = false
+    }
     val sections = buildList {
         add("favoritos" to "Favoritos"); add("playlists" to "Playlists")
         add("historico" to "Historico"); add("downloads" to "Downloads")
@@ -1382,6 +1576,15 @@ fun LibraryScreen(store: Store, profileTick: Int, say: (String) -> Unit) {
                                                 .border(1.dp, Card2,
                                                     RoundedCornerShape(18.dp))
                                                 .clickable {
+                                                    // artista abre a pagina dele
+                                                    if (section == "artists" ||
+                                                        it.browseId.startsWith("UC") ||
+                                                        it.browseId.startsWith("MPLA")) {
+                                                        openArtist?.invoke(ArtistRef(
+                                                            it.browseId, it.title,
+                                                            it.thumb))
+                                                        return@clickable
+                                                    }
                                                     loading = true
                                                     scope.launch {
                                                         try {
@@ -2393,6 +2596,39 @@ fun AccountScreen(store: Store, onProfileChange: () -> Unit, say: (String) -> Un
             }
         }
 
+        SectionTitle("Notificacao de musica")
+        Surface(Modifier.padding(horizontal = 16.dp), shape = RoundedCornerShape(20.dp),
+            color = Card) {
+            var notifTick by remember { mutableStateOf(0) }
+            val notifOn = remember(notifTick) {
+                androidx.core.app.NotificationManagerCompat.from(ctx)
+                    .areNotificationsEnabled() }
+            val notifLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.RequestPermission()) { notifTick++ }
+            Row(Modifier.padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Filled.Notifications, null,
+                    tint = if (notifOn) Green else Color(0xFFFCA5A5))
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(if (notifOn) "Tocando agora ligado"
+                        else "Tocando agora desligado",
+                        color = Color.White, fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp)
+                    Text("Notificacao com controles na tela de bloqueio e " +
+                        "no notch do aparelho.", color = Muted, fontSize = 13.sp)
+                }
+                if (!notifOn) Button(onClick = {
+                    if (Build.VERSION.SDK_INT >= 33) notifLauncher.launch(
+                        Manifest.permission.POST_NOTIFICATIONS)
+                    else ctx.startActivity(Intent(
+                        android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE,
+                            ctx.packageName))
+                }, colors = ButtonDefaults.buttonColors(containerColor = Violet2),
+                    shape = RoundedCornerShape(14.dp)) { Text("Ligar") }
+            }
+        }
+
         SectionTitle("Canvas")
         Surface(Modifier.padding(horizontal = 16.dp), shape = RoundedCornerShape(20.dp),
             color = Card) {
@@ -2414,7 +2650,7 @@ fun AccountScreen(store: Store, onProfileChange: () -> Unit, say: (String) -> Un
             }
         }
         Spacer(Modifier.height(16.dp))
-        Text("Levyra mobile 1.3.0 · Dimension", color = Muted, fontSize = 12.sp,
+        Text("Levyra mobile 1.3.2 · Dimension", color = Muted, fontSize = 12.sp,
             modifier = Modifier.padding(horizontal = 20.dp))
         Spacer(Modifier.height(30.dp))
     }
@@ -2437,11 +2673,30 @@ fun parseLyrics(synced: String, plain: String): List<LyricLine> {
     return plain.lines().filter { it.isNotBlank() }.map { LyricLine(-1, it.trim()) }
 }
 
+// Fundo sem canvas: imagem estatica da capa, escurecida, atras de tudo.
+// A capa de verdade continua visivel na arte do player, na frente.
+@Composable
+fun StaticCoverBackground(song: Song, background: Color = Bg) {
+    Box(Modifier.fillMaxSize()) {
+        if (song.thumb.isNotEmpty()) {
+            AsyncImage(song.thumb.replace("w120-h120", "w544-h544"), null,
+                Modifier.fillMaxSize().graphicsLayer { alpha = 0.5f },
+                contentScale = ContentScale.Crop)
+        }
+        Box(Modifier.fillMaxSize().background(
+            Brush.verticalGradient(listOf(
+                Color.Black.copy(alpha = 0.25f), Color.Transparent,
+                background.copy(alpha = 0.55f),
+                background.copy(alpha = 0.92f)))))
+    }
+}
+
 // Canvas visual: arte animada gerada no aparelho a partir da capa.
 // NADA de videoclipe — capa viva (zoom/pan lento), aurora, particulas,
 // aneis e visualizador. Estilo muda por musica (hash do id).
 @Composable
-fun CanvasArt(song: Song, playing: Boolean, dimmed: Boolean) {
+fun CanvasArt(song: Song, playing: Boolean, dimmed: Boolean,
+              cover: CoverPalette? = null) {
     val style = ((song.id.hashCode() % 3) + 3) % 3
     val energy by animateFloatAsState(if (playing) 1f else 0.25f,
         tween(700, easing = FastOutSlowInEasing), label = "canvas-energy")
@@ -2453,7 +2708,8 @@ fun CanvasArt(song: Song, playing: Boolean, dimmed: Boolean) {
     val breathe by transition.animateFloat(0f, 1f,
         infiniteRepeatable(tween(3200, easing = FastOutSlowInEasing),
             RepeatMode.Reverse), label = "breathe")
-    val palette = when (style) {
+    val palette = if (cover != null) listOf(cover.accent, cover.accent2, cover.lyric)
+    else when (style) {
         0 -> listOf(Violet, Green, Color(0xFFEC4899))
         1 -> listOf(Color(0xFF38BDF8), Violet, Green)
         else -> listOf(Color(0xFFF59E0B), Color(0xFFEC4899), Violet)
@@ -2528,13 +2784,15 @@ fun CanvasArt(song: Song, playing: Boolean, dimmed: Boolean) {
         Box(Modifier.fillMaxSize().background(
             Brush.verticalGradient(listOf(
                 Color.Black.copy(alpha = 0.08f), Color.Transparent,
-                Bg.copy(alpha = 0.45f), Bg.copy(alpha = 0.85f)))))
+                (cover?.background ?: Bg).copy(alpha = 0.45f),
+                (cover?.background ?: Bg).copy(alpha = 0.85f)))))
     }
 }
 
 // Canvas de verdade: video curto mudo em loop atras dos controles.
 @Composable
-fun CanvasVideo(url: String, playing: Boolean, dimmed: Boolean) {
+fun CanvasVideo(url: String, playing: Boolean, dimmed: Boolean,
+                background: Color = Bg) {
     val ctx = LocalContext.current
     val player = remember(url) {
         ExoPlayer.Builder(ctx).build().apply {
@@ -2552,6 +2810,9 @@ fun CanvasVideo(url: String, playing: Boolean, dimmed: Boolean) {
             PlayerView(c).apply {
                 this.player = player
                 useController = false
+                // TextureView: SurfaceView desenhava por cima da capa
+                // do player e a foto da musica sumia com canvas
+                setSurfaceType(PlayerView.SURFACE_TYPE_TEXTURE_VIEW)
                 resizeMode = androidx.media3.ui.AspectRatioFrameLayout
                     .RESIZE_MODE_ZOOM
                 setShutterBackgroundColor(android.graphics.Color.TRANSPARENT)
@@ -2562,7 +2823,8 @@ fun CanvasVideo(url: String, playing: Boolean, dimmed: Boolean) {
         Box(Modifier.fillMaxSize().background(
             Brush.verticalGradient(listOf(
                 Color.Black.copy(alpha = 0.25f), Color.Transparent,
-                Bg.copy(alpha = 0.55f), Bg.copy(alpha = 0.9f)))))
+                background.copy(alpha = 0.55f),
+                background.copy(alpha = 0.9f)))))
     }
 }
 
@@ -2646,6 +2908,8 @@ fun PlayerScreen(store: Store, onClose: () -> Unit, say: (String) -> Unit) {
     var showStylePicker by remember { mutableStateOf(false) }
     var showOptions by remember { mutableStateOf(false) }
     val styleDef = styleDef(styleId, PlayerStyles)
+    val cover = rememberCoverPalette(s, styleDef)
+    val effectiveStyle = styleDef.copy(accent = cover.accent, accent2 = cover.accent2)
     var karaokeResult by remember { mutableStateOf<String?>(null) }
     val micLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()) { granted ->
@@ -2691,18 +2955,23 @@ fun PlayerScreen(store: Store, onClose: () -> Unit, say: (String) -> Unit) {
         }
     }
     Box(Modifier.fillMaxSize().background(
-        Brush.verticalGradient(listOf(Color(0xFF2A1052), Bg)))) {
+        Brush.verticalGradient(listOf(cover.background, Bg)))) {
         LiveBackground(store, PlayerController.playing)
         if (s != null) {
+            // sem canvas: fundo com a imagem estatica da capa
+            AnimatedVisibility(visible = !canvasOn && styleId != "canvas",
+                enter = fadeIn(tween(700)), exit = fadeOut(tween(450))) {
+                StaticCoverBackground(s, cover.background)
+            }
             AnimatedVisibility(visible = canvasOn || styleId == "canvas",
                 enter = fadeIn(tween(700)) + scaleIn(tween(900), initialScale = 1.06f),
                 exit = fadeOut(tween(450))) {
                 if (canvasUrl != null) {
                     CanvasVideo(canvasUrl!!, PlayerController.playing,
-                        showLyrics || showQueue)
+                        showLyrics || showQueue, cover.background)
                 } else {
                     CanvasArt(s, PlayerController.playing,
-                        showLyrics || showQueue)
+                        showLyrics || showQueue, cover)
                 }
             }
         }
@@ -2725,11 +2994,11 @@ fun PlayerScreen(store: Store, onClose: () -> Unit, say: (String) -> Unit) {
                 Text(if (PlayerController.radioMode) "Radio" else "Tocando agora",
                     color = Muted, fontSize = 13.sp, modifier = Modifier.weight(1f))
                 IconButton(onClick = { showStylePicker = true }) {
-                    Icon(Icons.Filled.Palette, "estilo do player", tint = Color.White)
+                    Icon(Icons.Filled.Palette, "estilo do player", tint = cover.accent2)
                 }
                 IconButton(onClick = { showQueue = !showQueue; if (showQueue) showLyrics = false }) {
                     Icon(Icons.Filled.QueueMusic, "fila",
-                        tint = if (showQueue) Green else Color.White)
+                        tint = if (showQueue) cover.accent2 else Color.White)
                 }
                 IconButton(onClick = { showOptions = true }) {
                     Icon(Icons.Filled.MoreVert, "opcoes", tint = Color.White)
@@ -2763,7 +3032,7 @@ fun PlayerScreen(store: Store, onClose: () -> Unit, say: (String) -> Unit) {
                 Column(Modifier.weight(1f).fillMaxWidth()) {
                     // Karaoke com microfone: pontuacao ao vivo valendo Dimen
                     Surface(shape = RoundedCornerShape(18.dp),
-                        color = Card.copy(alpha = 0.85f),
+                        color = cover.background.copy(alpha = 0.88f),
                         modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp)) {
                         Row(Modifier.padding(12.dp),
                             verticalAlignment = Alignment.CenterVertically) {
@@ -2776,7 +3045,7 @@ fun PlayerScreen(store: Store, onClose: () -> Unit, say: (String) -> Unit) {
                                     else micLauncher.launch(
                                         android.Manifest.permission.RECORD_AUDIO)
                                 }, colors = IconButtonDefaults
-                                    .filledIconButtonColors(containerColor = Violet2,
+                                    .filledIconButtonColors(containerColor = cover.accent,
                                         contentColor = Color.White)) {
                                     Icon(Icons.Filled.Mic, "karaoke")
                                 }
@@ -2793,7 +3062,7 @@ fun PlayerScreen(store: Store, onClose: () -> Unit, say: (String) -> Unit) {
                                 Column(Modifier.weight(1f)) {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         Text("${KaraokeScorer.score} pts",
-                                            color = Green, fontSize = 20.sp,
+                                            color = cover.accent2, fontSize = 20.sp,
                                             fontWeight = FontWeight.Bold)
                                         Spacer(Modifier.width(10.dp))
                                         if (KaraokeScorer.combo >= 10)
@@ -2815,7 +3084,7 @@ fun PlayerScreen(store: Store, onClose: () -> Unit, say: (String) -> Unit) {
                                         Box(Modifier.fillMaxWidth(lvl)
                                             .fillMaxHeight()
                                             .background(Brush.horizontalGradient(
-                                                listOf(Violet, Green))))
+                                                listOf(cover.accent, cover.accent2))))
                                     }
                                 }
                                 Spacer(Modifier.width(10.dp))
@@ -2840,7 +3109,8 @@ fun PlayerScreen(store: Store, onClose: () -> Unit, say: (String) -> Unit) {
                         }
                     }
                     karaokeResult?.let { result ->
-                        Surface(shape = RoundedCornerShape(14.dp), color = Card2,
+                        Surface(shape = RoundedCornerShape(14.dp),
+                            color = cover.background.copy(alpha = 0.92f),
                             modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp)
                                 .clickable { karaokeResult = null }) {
                             Text(result, color = Color.White, fontSize = 14.sp,
@@ -2851,7 +3121,7 @@ fun PlayerScreen(store: Store, onClose: () -> Unit, say: (String) -> Unit) {
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     when {
                         lyricsLoading -> Box(Modifier.fillMaxSize(), Alignment.Center) {
-                            CircularProgressIndicator(color = Violet)
+                            CircularProgressIndicator(color = cover.accent)
                         }
                         lyrics.isEmpty() -> Box(Modifier.fillMaxSize(), Alignment.Center) {
                             Text("Sem letra pra essa musica", color = Muted)
@@ -2868,7 +3138,7 @@ fun PlayerScreen(store: Store, onClose: () -> Unit, say: (String) -> Unit) {
                                 contentPadding = PaddingValues(vertical = 40.dp)) {
                                 itemsIndexed(lyrics) { i, line ->
                                     val lineColor by animateColorAsState(when {
-                                            i == currentLine -> Color.White
+                                            i == currentLine -> cover.lyric
                                             line.timeMs >= 0 && line.timeMs < pos ->
                                                 Muted.copy(alpha = 0.45f)
                                             else -> Muted
@@ -2918,7 +3188,7 @@ fun PlayerScreen(store: Store, onClose: () -> Unit, say: (String) -> Unit) {
                             say(if (delta < 0) "-10s" else "+10s")
                         })
                     }) {
-                    PlayerArtwork(styleId, s, PlayerController.playing)
+                    PlayerArtwork(styleId, s, PlayerController.playing, effectiveStyle)
                 }
             }
             AnimatedContent(targetState = s.id, label = "player-title",
@@ -2932,8 +3202,21 @@ fun PlayerScreen(store: Store, onClose: () -> Unit, say: (String) -> Unit) {
                     Text(s.title, color = Color.White, fontSize = 22.sp,
                         fontWeight = FontWeight.Bold, maxLines = 2,
                         overflow = TextOverflow.Ellipsis)
-                    Text(s.artist, color = Muted, fontSize = 15.sp, maxLines = 1,
-                        overflow = TextOverflow.Ellipsis)
+                    // tocar no nome do artista abre a pagina dele
+                    val openArtist = LocalOpenArtist.current
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(artistNameOf(s),
+                            color = cover.lyric.copy(alpha = 0.85f),
+                            fontSize = 15.sp, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.clip(RoundedCornerShape(8.dp))
+                                .clickable(enabled = openArtist != null) {
+                                    openArtist?.invoke(artistRefOf(s)) }
+                                .padding(vertical = 4.dp, horizontal = 2.dp))
+                        Icon(Icons.Filled.ChevronRight, "pagina do artista",
+                            tint = cover.lyric.copy(alpha = 0.6f),
+                            modifier = Modifier.size(18.dp))
+                    }
                 }
             }
             PlayerController.error?.let {
@@ -2941,13 +3224,13 @@ fun PlayerScreen(store: Store, onClose: () -> Unit, say: (String) -> Unit) {
                     modifier = Modifier.padding(top = 4.dp))
             }
             Spacer(Modifier.height(10.dp))
-            ProgressBar(pos, dur, styleDef.accent, styleDef.accent2) { PlayerController.seekTo(it) }
+            ProgressBar(pos, dur, cover.accent, cover.accent2) { PlayerController.seekTo(it) }
             Row(Modifier.fillMaxWidth().padding(vertical = 6.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = { PlayerController.toggleShuffle() }) {
                     Icon(Icons.Filled.Shuffle, "aleatorio",
-                        tint = if (PlayerController.shuffle) Green else Muted)
+                        tint = if (PlayerController.shuffle) cover.accent2 else Muted)
                 }
                 IconButton(onClick = { PlayerController.prev() },
                     modifier = Modifier.size(56.dp)) {
@@ -2961,9 +3244,10 @@ fun PlayerScreen(store: Store, onClose: () -> Unit, say: (String) -> Unit) {
                     modifier = Modifier.size(72.dp).graphicsLayer {
                         scaleX = playScale; scaleY = playScale },
                     colors = IconButtonDefaults.filledIconButtonColors(
-                        containerColor = if (styleId == "spotify") styleDef.accent
-                            else if (styleId == "minimal") Color.White else Violet2,
-                        contentColor = if (styleId in listOf("spotify", "minimal"))
+                        containerColor = cover.accent,
+                        contentColor = if (cover.accent.red * 0.299f +
+                                cover.accent.green * 0.587f +
+                                cover.accent.blue * 0.114f > 0.62f)
                             Color.Black else Color.White)) {
                     AnimatedContent(targetState = PlayerController.playing,
                         label = "play-icon",
@@ -2975,7 +3259,7 @@ fun PlayerScreen(store: Store, onClose: () -> Unit, say: (String) -> Unit) {
                                     scaleOut(tween(120), targetScale = 0.5f))
                         }) { playing ->
                         if (PlayerController.buffering)
-                            CircularProgressIndicator(color = Color.White,
+                            CircularProgressIndicator(color = cover.lyric,
                                 modifier = Modifier.size(32.dp))
                         else Icon(if (playing) Icons.Filled.Pause
                             else Icons.Filled.PlayArrow, "tocar/pausar",
@@ -2990,7 +3274,7 @@ fun PlayerScreen(store: Store, onClose: () -> Unit, say: (String) -> Unit) {
                 IconButton(onClick = { PlayerController.cycleRepeat() }) {
                     Icon(if (PlayerController.repeat == 2) Icons.Filled.RepeatOne
                         else Icons.Filled.Repeat, "repetir",
-                        tint = if (PlayerController.repeat > 0) Green else Muted)
+                        tint = if (PlayerController.repeat > 0) cover.accent2 else Muted)
                 }
             }
             Row(Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 14.dp),
@@ -3010,7 +3294,7 @@ fun PlayerScreen(store: Store, onClose: () -> Unit, say: (String) -> Unit) {
                     scope.launch { try { Dimension.sync(store) } catch (e: Exception) {} }
                 }) {
                     Icon(if (fav) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
-                        "favoritar", tint = if (fav) Color(0xFFEC4899) else Color.White,
+                        "favoritar", tint = if (fav) cover.accent else Color.White,
                         modifier = Modifier.graphicsLayer {
                             scaleX = favPop.value; scaleY = favPop.value })
                 }
@@ -3026,7 +3310,7 @@ fun PlayerScreen(store: Store, onClose: () -> Unit, say: (String) -> Unit) {
                     }
                 }) {
                     Icon(Icons.Filled.Lyrics, "letra",
-                        tint = if (showLyrics) Green else Color.White)
+                        tint = if (showLyrics) cover.lyric else Color.White)
                 }
                 IconButton(onClick = {
                     PlayerController.playList(ctx, listOf(s), 0, radio = true)
@@ -3041,19 +3325,19 @@ fun PlayerScreen(store: Store, onClose: () -> Unit, say: (String) -> Unit) {
                     say(if (canvasOn) "Canvas ligado" else "Canvas desligado")
                 }) {
                     Icon(Icons.Filled.AutoAwesome, "canvas",
-                        tint = if (canvasOn) Green else Muted)
+                        tint = if (canvasOn) cover.accent2 else Muted)
                 }
                 if (store.isDownloaded(s.id)) {
-                    Icon(Icons.Filled.DownloadDone, "baixada", tint = Green,
+                    Icon(Icons.Filled.DownloadDone, "baixada", tint = cover.accent2,
                         modifier = Modifier.padding(12.dp))
                 } else if (downloading != null) {
                     Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
                         if ((downloading ?: 0) <= 0)
-                            CircularProgressIndicator(color = Violet,
+                            CircularProgressIndicator(color = cover.accent,
                                 modifier = Modifier.size(26.dp))
                         else {
                             CircularProgressIndicator(
-                                progress = { (downloading ?: 0) / 100f }, color = Violet,
+                                progress = { (downloading ?: 0) / 100f }, color = cover.accent,
                                 modifier = Modifier.size(34.dp))
                             Text("${downloading}%", color = Color.White, fontSize = 9.sp)
                         }
@@ -3092,6 +3376,351 @@ fun PlayerScreen(store: Store, onClose: () -> Unit, say: (String) -> Unit) {
             exit = fadeOut(tween(240)) + slideOutVertically(tween(320)) { it / 3 }) {
             VideoScreen(store, s, onClose = { showVideo = false }, say = say)
         }
+    }
+}
+
+// Pagina do artista: foto, seguidores, seguir (conta do YouTube deste
+// perfil), top musicas, albuns e relacionados. Abre pelo nome do
+// artista em qualquer lugar e pelo resultado de artista na busca.
+@Composable
+fun ArtistScreen(store: Store, ref: ArtistRef, onBack: () -> Unit,
+                 onOpenPlayer: () -> Unit, say: (String) -> Unit) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var page by remember { mutableStateOf<ArtistPage?>(null) }
+    var loading by remember { mutableStateOf(true) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var subscribed by remember { mutableStateOf<Boolean?>(null) }
+    var descOpen by remember { mutableStateOf(false) }
+    val openArtist = LocalOpenArtist.current
+    val openCollection = LocalOpenCollection.current
+    LaunchedEffect(ref.browseId, ref.name) {
+        loading = true; error = null
+        try {
+            var browseId = ref.browseId
+            if (!browseId.startsWith("UC") && !browseId.startsWith("MPLA")) {
+                // sem id do artista: acha pelo nome na busca de artistas
+                val found = Api.search(ref.name).second
+                browseId = (found.firstOrNull {
+                    it.title.equals(ref.name, true) } ?: found.firstOrNull())
+                    ?.browseId ?: ""
+            }
+            if (browseId.isEmpty())
+                throw Exception("Nao achei a pagina de ${ref.name}")
+            val p = Api.artist(store, browseId)
+            page = p; subscribed = p.subscribed
+        } catch (e: Exception) {
+            error = e.message ?: "nao consegui abrir o artista"
+        }
+        loading = false
+    }
+    Column(Modifier.fillMaxSize().background(
+        Brush.verticalGradient(listOf(Color(0xFF1E0A3C), Bg, Bg)))
+        .navigationBarsPadding()) {
+        Box(Modifier.weight(1f)) {
+            when {
+                loading -> Column(Modifier.fillMaxSize(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center) {
+                    CircularProgressIndicator(color = Violet)
+                    Spacer(Modifier.height(14.dp))
+                    Text("Abrindo ${ref.name}…", color = Muted, fontSize = 14.sp)
+                }
+                error != null || page == null -> Column(Modifier.fillMaxSize()
+                    .padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center) {
+                    Text(error ?: "Artista nao encontrado", color = Color.White,
+                        fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(16.dp))
+                    Button(onClick = onBack,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Violet2)) { Text("Voltar") }
+                }
+                else -> {
+                    val p = page!!
+                    LazyColumn(Modifier.fillMaxSize()) {
+                        item {
+                            Box(Modifier.fillMaxWidth().height(250.dp)) {
+                                val banner = p.banner.ifEmpty { p.photo }
+                                    .ifEmpty { ref.thumb }
+                                if (banner.isNotEmpty())
+                                    AsyncImage(banner, null, Modifier.fillMaxSize(),
+                                        contentScale = ContentScale.Crop)
+                                Box(Modifier.fillMaxSize().background(
+                                    Brush.verticalGradient(listOf(
+                                        Color.Black.copy(alpha = 0.35f),
+                                        Color.Transparent, Bg))))
+                                Column(Modifier.align(Alignment.BottomStart)
+                                    .padding(start = 20.dp, end = 20.dp,
+                                        bottom = 14.dp)) {
+                                    if (p.photo.isNotEmpty())
+                                        AsyncImage(p.photo, null,
+                                            Modifier.size(84.dp).clip(CircleShape)
+                                                .border(3.dp, Violet, CircleShape),
+                                            contentScale = ContentScale.Crop)
+                                    Spacer(Modifier.height(8.dp))
+                                    Text(p.name.ifEmpty { ref.name },
+                                        color = Color.White, fontSize = 30.sp,
+                                        fontWeight = FontWeight.Bold, maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis)
+                                    if (p.subscribers.isNotEmpty())
+                                        Text(p.subscribers + " seguidores",
+                                            color = Muted, fontSize = 13.sp)
+                                }
+                            }
+                        }
+                        item {
+                            Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Button(onClick = {
+                                    if (p.topSongs.isNotEmpty())
+                                        PlayerController.playList(ctx, p.topSongs, 0)
+                                    else say("Sem musicas pra tocar")
+                                }, colors = ButtonDefaults.buttonColors(
+                                    containerColor = Green, contentColor = Color.Black),
+                                    shape = RoundedCornerShape(999.dp)) {
+                                    Icon(Icons.Filled.PlayArrow, null,
+                                        modifier = Modifier.size(20.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Tocar", fontWeight = FontWeight.Bold)
+                                }
+                                FilledIconButton(onClick = {
+                                    if (p.topSongs.isNotEmpty()) {
+                                        PlayerController.playList(ctx,
+                                            p.topSongs.shuffled(), 0)
+                                        say("Aleatorio do artista")
+                                    }
+                                }, colors = IconButtonDefaults
+                                    .filledIconButtonColors(containerColor = Card2,
+                                        contentColor = Color.White)) {
+                                    Icon(Icons.Filled.Shuffle, "aleatorio")
+                                }
+                                if (p.channelId.isNotEmpty()) {
+                                    val following = subscribed == true
+                                    OutlinedButton(onClick = {
+                                        if (store.ytAuth() == null) {
+                                            say("Conecta o YouTube na Conta pra seguir")
+                                        } else scope.launch {
+                                            try {
+                                                Api.subscribe(store, p.channelId,
+                                                    !following)
+                                                subscribed = !following
+                                                say(if (!following)
+                                                    "Seguindo ${p.name}"
+                                                    else "Deixou de seguir")
+                                            } catch (e: Exception) {
+                                                say(e.message ?: "nao deu pra seguir")
+                                            }
+                                        }
+                                    }, shape = RoundedCornerShape(999.dp),
+                                        colors = ButtonDefaults.outlinedButtonColors(
+                                            contentColor = if (following) Green
+                                                else Color.White)) {
+                                        Icon(if (following) Icons.Filled.Check
+                                            else Icons.Filled.PersonAdd, null,
+                                            modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(if (following) "Seguindo" else "Seguir")
+                                    }
+                                }
+                            }
+                            if (p.description.isNotEmpty()) {
+                                Text(p.description, color = Muted, fontSize = 13.sp,
+                                    maxLines = if (descOpen) Int.MAX_VALUE else 3,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 20.dp)
+                                        .clickable { descOpen = !descOpen })
+                            }
+                        }
+                        if (p.topSongs.isNotEmpty()) {
+                            item { SectionTitle("Top musicas") }
+                            itemsIndexed(p.topSongs) { i, s ->
+                                SongRow(store, s,
+                                    { PlayerController.playList(ctx, p.topSongs, i) },
+                                    say, animIndex = i)
+                            }
+                        }
+                        if (p.albums.isNotEmpty()) {
+                            item { SectionTitle("Albuns e singles") }
+                            item {
+                                LazyRow(contentPadding =
+                                    PaddingValues(horizontal = 16.dp),
+                                    horizontalArrangement =
+                                        Arrangement.spacedBy(12.dp)) {
+                                    itemsIndexed(p.albums) { i, a ->
+                                        EnterAnim(i) {
+                                            Column(Modifier.width(132.dp)
+                                                .clickable {
+                                                    openCollection?.invoke(a) }) {
+                                                Thumb(a.thumb, 132, 16)
+                                                Spacer(Modifier.height(6.dp))
+                                                Text(a.title, color = Color.White,
+                                                    fontSize = 14.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis)
+                                                Text(a.subtitle, color = Muted,
+                                                    fontSize = 12.sp, maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        p.shelves.filter { (name, _) ->
+                            !name.contains("Top", true) }.forEach { (name, songs) ->
+                            item { SectionTitle(name) }
+                            itemsIndexed(songs) { i, s ->
+                                SongRow(store, s,
+                                    { PlayerController.playList(ctx, songs, i) },
+                                    say, animIndex = i)
+                            }
+                        }
+                        if (p.related.isNotEmpty()) {
+                            item { SectionTitle("Os fas tambem gostam") }
+                            item {
+                                LazyRow(contentPadding =
+                                    PaddingValues(horizontal = 16.dp),
+                                    horizontalArrangement =
+                                        Arrangement.spacedBy(14.dp)) {
+                                    itemsIndexed(p.related) { i, a ->
+                                        EnterAnim(i) {
+                                            Column(Modifier.width(84.dp).clickable {
+                                                openArtist?.invoke(ArtistRef(
+                                                    a.browseId, a.title, a.thumb)) },
+                                                horizontalAlignment =
+                                                    Alignment.CenterHorizontally) {
+                                                Box(Modifier.size(80.dp)
+                                                    .clip(CircleShape)
+                                                    .border(2.dp, Violet,
+                                                        CircleShape)) {
+                                                    Thumb(a.thumb, 80, 40)
+                                                }
+                                                Spacer(Modifier.height(6.dp))
+                                                Text(a.title, color = Color.White,
+                                                    fontSize = 12.sp, maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        item { Spacer(Modifier.height(28.dp)) }
+                    }
+                }
+            }
+            IconButton(onClick = onBack,
+                modifier = Modifier.statusBarsPadding()
+                    .padding(start = 8.dp, top = 8.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.45f))) {
+                Icon(Icons.Filled.ArrowBack, "voltar", tint = Color.White)
+            }
+        }
+        if (PlayerController.current != null)
+            MiniPlayer(store, onOpen = onOpenPlayer)
+    }
+}
+
+// Pagina de album/playlist (da pagina do artista, da busca e da home
+// do YouTube conectado): musicas da colecao, tocar tudo ou aleatorio.
+@Composable
+fun CollectionScreen(store: Store, item: LibItem, onBack: () -> Unit,
+                     onOpenPlayer: () -> Unit, say: (String) -> Unit) {
+    val ctx = LocalContext.current
+    var songs by remember { mutableStateOf<List<Song>>(emptyList()) }
+    var loading by remember { mutableStateOf(true) }
+    LaunchedEffect(item.browseId, item.playlistId, item.title) {
+        loading = true
+        var found: List<Song> = emptyList()
+        if (store.ytAuth() != null) {
+            try {
+                val section = if (item.browseId.startsWith("MPRE") ||
+                    item.browseId.startsWith("OLAK")) "album" else "playlist"
+                found = Api.lib(store, section, item.browseId,
+                    item.playlistId).first
+            } catch (e: Exception) { /* cai pra busca */ }
+        }
+        if (found.isEmpty()) {
+            try {
+                found = Api.search(item.title + " " + item.subtitle).first
+            } catch (e: Exception) { say(e.message ?: "nao consegui abrir") }
+        }
+        songs = found; loading = false
+    }
+    Column(Modifier.fillMaxSize().background(
+        Brush.verticalGradient(listOf(Color(0xFF1E0A3C), Bg, Bg)))
+        .navigationBarsPadding()) {
+        Box(Modifier.weight(1f)) {
+            LazyColumn(Modifier.fillMaxSize()) {
+                item {
+                    Column(Modifier.padding(start = 20.dp, end = 20.dp, top = 64.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally) {
+                        Thumb(item.thumb, 180, 20)
+                        Spacer(Modifier.height(14.dp))
+                        Text(item.title, color = Color.White, fontSize = 24.sp,
+                            fontWeight = FontWeight.Bold, maxLines = 2,
+                            overflow = TextOverflow.Ellipsis)
+                        if (item.subtitle.isNotEmpty())
+                            Text(item.subtitle, color = Muted, fontSize = 14.sp,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Spacer(Modifier.height(14.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Button(onClick = {
+                                if (songs.isNotEmpty())
+                                    PlayerController.playList(ctx, songs, 0)
+                                else say("Ainda carregando")
+                            }, colors = ButtonDefaults.buttonColors(
+                                containerColor = Green, contentColor = Color.Black),
+                                shape = RoundedCornerShape(999.dp)) {
+                                Icon(Icons.Filled.PlayArrow, null,
+                                    modifier = Modifier.size(20.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Tocar", fontWeight = FontWeight.Bold)
+                            }
+                            FilledIconButton(onClick = {
+                                if (songs.isNotEmpty()) {
+                                    PlayerController.playList(ctx,
+                                        songs.shuffled(), 0)
+                                    say("Aleatorio ligado")
+                                }
+                            }, colors = IconButtonDefaults
+                                .filledIconButtonColors(containerColor = Card2,
+                                    contentColor = Color.White)) {
+                                Icon(Icons.Filled.Shuffle, "aleatorio")
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
+                    }
+                }
+                if (loading) item {
+                    Box(Modifier.fillMaxWidth().padding(36.dp), Alignment.Center) {
+                        CircularProgressIndicator(color = Violet) }
+                } else if (songs.isEmpty()) item {
+                    EmptyText("Nenhuma musica achei nessa colecao.")
+                }
+                itemsIndexed(songs) { i, s ->
+                    SongRow(store, s,
+                        { PlayerController.playList(ctx, songs, i) }, say,
+                        animIndex = i)
+                }
+                item { Spacer(Modifier.height(28.dp)) }
+            }
+            IconButton(onClick = onBack,
+                modifier = Modifier.statusBarsPadding()
+                    .padding(start = 8.dp, top = 8.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.45f))) {
+                Icon(Icons.Filled.ArrowBack, "voltar", tint = Color.White)
+            }
+        }
+        if (PlayerController.current != null)
+            MiniPlayer(store, onOpen = onOpenPlayer)
     }
 }
 
@@ -3178,6 +3807,8 @@ fun VideoScreen(store: Store, song: Song, onClose: () -> Unit, say: (String) -> 
                 PlayerView(c).apply {
                     this.player = player
                     useController = true
+                    // TextureView pra nao desenhar por cima dos controles
+                    setSurfaceType(PlayerView.SURFACE_TYPE_TEXTURE_VIEW)
                     // sem o spinner proprio: um carregamento so (o nosso)
                     setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
                     resizeMode =

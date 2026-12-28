@@ -49,6 +49,23 @@ data class LibItem(
 
 data class Profile(val id: String, val name: String, val color: String)
 
+// Pagina do artista (ponte /artist): top musicas, albuns, relacionados
+// e prateleiras. Funciona sem login; com YouTube conectado traz tambem
+// se o perfil ja segue o artista.
+data class ArtistPage(
+    val browseId: String, val channelId: String, val name: String,
+    val photo: String, val banner: String, val description: String,
+    val subscribers: String, val subscribed: Boolean?,
+    val topSongs: List<Song>, val albums: List<LibItem>,
+    val related: List<LibItem>,
+    val shelves: List<Pair<String, List<Song>>>
+)
+
+// Prateleira da home do YouTube conectado (ponte /home-auth): e a home
+// personalizada da conta daquele perfil, nao uma prateleira generica.
+data class HomeShelf(val name: String, val songs: List<Song>,
+                     val items: List<LibItem>)
+
 // Playlist local (criada no aparelho, por perfil)
 data class LocalPlaylist(val id: String, val name: String, val songs: List<Song>)
 
@@ -358,16 +375,74 @@ class Store(ctx: Context) {
 }
 
 object Api {
-    suspend fun home(): List<Pair<String, List<Song>>> {
-        val d = httpJson("$BRIDGE/home")
+    // Home do YouTube conectado DESTE perfil (ponte /home-auth): so
+    // prateleiras da conta logada. Sem login nao tem home generica —
+    // a home fica so com o que e do perfil na conta Dimension/aparelho.
+    suspend fun homeAuth(store: Store): List<HomeShelf> {
+        val d = withAccess(store) { token ->
+            httpJson("$BRIDGE/home-auth", "POST",
+                JSONObject().put("access_token", token))
+        }
         val shelves = d.optJSONArray("shelves") ?: JSONArray()
-        val out = ArrayList<Pair<String, List<Song>>>()
+        val out = ArrayList<HomeShelf>()
         for (i in 0 until shelves.length()) {
             val o = shelves.optJSONObject(i) ?: continue
             val songs = songsOf(o.optJSONArray("songs"))
-            if (songs.isNotEmpty()) out.add(o.optString("name") to songs)
+            val items = itemsOf(o.optJSONArray("items"))
+            if (songs.isNotEmpty() || items.isNotEmpty())
+                out.add(HomeShelf(o.optString("name", "Do teu YouTube"),
+                    songs, items))
         }
         return out
+    }
+
+    // Pagina do artista. Com YouTube conectado neste perfil usa o
+    // token dele (traz "seguindo"); sem login a ponte abre publico.
+    suspend fun artist(store: Store, browseId: String): ArtistPage {
+        val d = if (store.ytAuth() != null) {
+            try {
+                withAccess(store) { token ->
+                    httpJson("$BRIDGE/artist", "POST", JSONObject()
+                        .put("access_token", token).put("browseId", browseId))
+                }
+            } catch (e: Exception) {
+                httpJson("$BRIDGE/artist", "POST",
+                    JSONObject().put("browseId", browseId))
+            }
+        } else {
+            httpJson("$BRIDGE/artist", "POST",
+                JSONObject().put("browseId", browseId))
+        }
+        val shelvesArr = d.optJSONArray("shelves") ?: JSONArray()
+        val shelves = ArrayList<Pair<String, List<Song>>>()
+        for (i in 0 until shelvesArr.length()) {
+            val o = shelvesArr.optJSONObject(i) ?: continue
+            val songs = songsOf(o.optJSONArray("songs"))
+            if (songs.isNotEmpty())
+                shelves.add(o.optString("name") to songs)
+        }
+        return ArtistPage(
+            browseId = d.optString("browseId").ifEmpty { browseId },
+            channelId = d.optString("channelId"),
+            name = d.optString("name"),
+            photo = d.optString("photo"), banner = d.optString("banner"),
+            description = d.optString("description"),
+            subscribers = d.optString("subscribers"),
+            subscribed = if (d.has("subscribed") && !d.isNull("subscribed"))
+                d.optBoolean("subscribed") else null,
+            topSongs = songsOf(d.optJSONArray("topSongs")),
+            albums = itemsOf(d.optJSONArray("albums")),
+            related = itemsOf(d.optJSONArray("related")),
+            shelves = shelves)
+    }
+
+    // Seguir/deixar de seguir artista na conta do YouTube deste perfil.
+    suspend fun subscribe(store: Store, channelId: String, follow: Boolean) {
+        withAccess(store) { token ->
+            httpJson("$BRIDGE/subscribe", "POST", JSONObject()
+                .put("access_token", token).put("channelId", channelId)
+                .put("subscribe", follow))
+        }
     }
     suspend fun search(q: String): Triple<List<Song>, List<LibItem>, List<LibItem>> {
         val d = httpJson("$BRIDGE/search?q=" + enc(q))

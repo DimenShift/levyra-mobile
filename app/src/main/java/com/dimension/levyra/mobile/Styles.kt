@@ -127,8 +127,9 @@ private fun useRotation(playing: Boolean, periodMs: Float = 26000f): Float {
 }
 
 @Composable
-fun PlayerArtwork(styleId: String, song: Song, playing: Boolean) {
-    val def = styleDef(styleId, PlayerStyles)
+fun PlayerArtwork(styleId: String, song: Song, playing: Boolean,
+                  defOverride: StyleDef? = null) {
+    val def = defOverride ?: styleDef(styleId, PlayerStyles)
     val scale by animateFloatAsState(if (playing) 1f else 0.94f,
         spring(dampingRatio = 0.55f, stiffness = 260f), label = "art-scale")
     val rotation = useRotation(playing)
@@ -203,9 +204,11 @@ fun PlayerArtwork(styleId: String, song: Song, playing: Boolean) {
                         .background(Bg).border(2.dp, def.accent, CircleShape))
                 }
                 "canvas" -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Box(Modifier.size(112.dp)
+                    // capa bem visivel na frente do canvas (nunca some)
+                    Box(Modifier.size(184.dp)
                         .graphicsLayer {
                             rotationZ = rotation; scaleX = scale; scaleY = scale }
+                        .shadow(30.dp, CircleShape, clip = false)
                         .clip(CircleShape)
                         .border(3.dp, Brush.sweepGradient(
                             listOf(def.accent, def.accent2, def.accent)), CircleShape)) {
@@ -285,7 +288,7 @@ fun PlayerArtwork(styleId: String, song: Song, playing: Boolean) {
                                 alpha = if (playing) glowAlpha else 0.15f }
                             .clip(CircleShape)
                             .background(Brush.radialGradient(listOf(
-                                Violet.copy(alpha = 0.55f), Color.Transparent))))
+                                def.accent.copy(alpha = 0.55f), Color.Transparent))))
                         Box(Modifier.fillMaxWidth(0.78f).aspectRatio(1f)
                             .graphicsLayer {
                                 rotationZ = rotation; scaleX = scale; scaleY = scale }
@@ -296,7 +299,7 @@ fun PlayerArtwork(styleId: String, song: Song, playing: Boolean) {
                                 .background(Bg.copy(alpha = 0.88f)),
                                 contentAlignment = Alignment.Center) {
                                 Box(Modifier.size(16.dp).clip(CircleShape)
-                                    .background(Violet))
+                                    .background(def.accent))
                             }
                         }
                     }
@@ -438,8 +441,14 @@ private fun MiniTitles(song: Song, accent: Color) {
             Text(song.title, color = Color.White, fontSize = 14.sp,
                 fontWeight = FontWeight.Bold, maxLines = 1,
                 overflow = TextOverflow.Ellipsis)
-            Text(song.artist, color = Muted, fontSize = 12.sp, maxLines = 1,
-                overflow = TextOverflow.Ellipsis)
+            // nome do artista abre a pagina dele, sem abrir o player
+            val openArtist = LocalOpenArtist.current
+            Text(artistNameOf(song), color = Muted, fontSize = 12.sp,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.clip(RoundedCornerShape(6.dp))
+                    .clickable(enabled = openArtist != null) {
+                        openArtist?.invoke(artistRefOf(song)) }
+                    .padding(vertical = 2.dp))
         }
     }
 }

@@ -12,8 +12,8 @@ android {
         applicationId = "com.dimension.levyra.mobile"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "1.3.0"
+        versionCode = 10
+        versionName = "1.3.4"
     }
     signingConfigs {
         getByName("debug") {

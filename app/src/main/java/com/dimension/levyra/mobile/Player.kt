@@ -3,11 +3,13 @@ package com.dimension.levyra.mobile
 import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.Notification
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.content.pm.ServiceInfo
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -67,7 +69,12 @@ class LevyraNotificationProvider(private val service: PlaybackService) :
         customLayout: ImmutableList<CommandButton>,
         actionFactory: MediaNotification.ActionFactory,
         onNotificationChangedCallback: MediaNotification.Provider.Callback
-    ): MediaNotification {
+    ): MediaNotification = MediaNotification(NOTIFICATION_ID,
+        build(session, onNotificationChangedCallback))
+
+    fun build(session: MediaSession,
+              onNotificationChangedCallback: MediaNotification.Provider.Callback? = null
+    ): Notification {
         val ctx = service
         ensureChannel(ctx)
         val player = session.player
@@ -84,9 +91,11 @@ class LevyraNotificationProvider(private val service: PlaybackService) :
                         BitmapFactory.decodeStream(it) }
                     if (bmp != null) {
                         artwork[artUri] = bmp
-                        onNotificationChangedCallback.onNotificationChanged(
-                            createNotification(session, customLayout,
-                                actionFactory, onNotificationChangedCallback))
+                        if (onNotificationChangedCallback != null)
+                            onNotificationChangedCallback.onNotificationChanged(
+                                MediaNotification(NOTIFICATION_ID,
+                                    build(session, onNotificationChangedCallback)))
+                        else service.refreshNotification()
                     }
                 } catch (e: Exception) { /* capa e enfeite */ }
                 fetching.remove(artUri)
@@ -109,23 +118,25 @@ class LevyraNotificationProvider(private val service: PlaybackService) :
             .setShowWhen(false)
             .setSilent(true)
             .addAction(R.drawable.ic_notif_prev, "Anterior",
-                actionFactory.createMediaActionPendingIntent(
-                    session, Player.COMMAND_SEEK_TO_PREVIOUS))
+                serviceAction(ctx, PlaybackService.ACTION_PREV, 11))
             .addAction(
                 if (playing) R.drawable.ic_notif_pause
                 else R.drawable.ic_notif_play,
                 if (playing) "Pausar" else "Tocar",
-                actionFactory.createMediaActionPendingIntent(
-                    session, Player.COMMAND_PLAY_PAUSE))
+                serviceAction(ctx, PlaybackService.ACTION_TOGGLE, 12))
             .addAction(R.drawable.ic_notif_next, "Proxima",
-                actionFactory.createMediaActionPendingIntent(
-                    session, Player.COMMAND_SEEK_TO_NEXT))
+                serviceAction(ctx, PlaybackService.ACTION_NEXT, 13))
             .setStyle(androidx.media.app.NotificationCompat.MediaStyle()
                 .setMediaSession(session.sessionCompatToken)
                 .setShowActionsInCompactView(0, 1, 2))
         if (art != null) builder.setLargeIcon(art)
-        return MediaNotification(NOTIFICATION_ID, builder.build())
+        return builder.build()
     }
+
+    private fun serviceAction(ctx: Context, action: String, code: Int): PendingIntent =
+        PendingIntent.getService(ctx, code,
+            Intent(ctx, PlaybackService::class.java).setAction(action),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
 
     override fun handleCustomCommand(
         session: MediaSession, action: String, extras: android.os.Bundle
@@ -135,17 +146,23 @@ class LevyraNotificationProvider(private val service: PlaybackService) :
         if (Build.VERSION.SDK_INT < 26) return
         val nm = ctx.getSystemService(NotificationManager::class.java)
         if (nm.getNotificationChannel(CHANNEL) == null) {
+            // Canal NOVO (v2) com importancia padrao: o canal antigo era
+            // LOW e o HyperOS escondia a notificacao da tela de bloqueio/
+            // notch; canal ja criado nao muda de importancia, por isso o id novo.
             val ch = NotificationChannel(CHANNEL, "Musica tocando",
-                NotificationManager.IMPORTANCE_LOW)
+                NotificationManager.IMPORTANCE_DEFAULT)
             ch.description = "Controles da musica do Levyra"
             ch.setShowBadge(false)
+            ch.setSound(null, null)
+            ch.enableVibration(false)
+            ch.enableLights(false)
             ch.lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
             nm.createNotificationChannel(ch)
         }
     }
 
     companion object {
-        const val CHANNEL = "levyra_playback"
+        const val CHANNEL = "levyra_playback_v2"
         const val NOTIFICATION_ID = 1001
     }
 }
@@ -153,17 +170,88 @@ class LevyraNotificationProvider(private val service: PlaybackService) :
 @UnstableApi
 class PlaybackService : MediaSessionService() {
     private var session: MediaSession? = null
+    private var provider: LevyraNotificationProvider? = null
+    private var exoPlayer: ExoPlayer? = null
+    private var foreground = false
+    private val playerListener = object : Player.Listener {
+        override fun onIsPlayingChanged(isPlaying: Boolean) = refreshNotification()
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) =
+            refreshNotification()
+        override fun onPlaybackStateChanged(state: Int) = refreshNotification()
+        override fun onMediaItemTransition(item: MediaItem?, reason: Int) =
+            refreshNotification()
+    }
+
     override fun onCreate() {
         super.onCreate()
-        setMediaNotificationProvider(LevyraNotificationProvider(this))
+        val prov = LevyraNotificationProvider(this)
+        provider = prov
+        setMediaNotificationProvider(prov)
         val player = PlayerController.ensure(this)
+        exoPlayer = player
         val openApp = PendingIntent.getActivity(this, 0,
             Intent(this, MainActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        session = MediaSession.Builder(this, LevyraPlayer(player))
+        val built = MediaSession.Builder(this, LevyraPlayer(player))
             .setSessionActivity(openApp)
             .build()
+        session = built
+        // Registrar a sessao no servico: sem isso, subindo o servico na mao
+        // (sem MediaController conectado), o MediaSessionService nao sabia
+        // da sessao e NUNCA postava a notificacao (sem tela de bloqueio,
+        // sem notch). Era essa a causa.
+        addSession(built)
+        player.addListener(playerListener)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        super.onStartCommand(intent, flags, startId)
+        when (intent?.action) {
+            ACTION_TOGGLE -> PlayerController.toggle()
+            ACTION_NEXT -> PlayerController.next()
+            ACTION_PREV -> PlayerController.prev()
+        }
+        // startForeground IMEDIATO: quem chamou startForegroundService exige
+        // a notificacao em poucos segundos, mas resolver a musica pode
+        // demorar mais que isso e o sistema matava o servico antes da
+        // notificacao existir.
+        refreshNotification(forceForeground = intent?.action == null)
+        return START_STICKY
+    }
+
+    fun refreshNotification(forceForeground: Boolean = false) {
+        val s = session ?: return
+        val prov = provider ?: return
+        val player = s.player
+        val shouldForeground = forceForeground || player.isPlaying ||
+            player.playWhenReady || player.playbackState == Player.STATE_BUFFERING
+        try {
+            val notification = prov.build(s)
+            if (shouldForeground) {
+                if (Build.VERSION.SDK_INT >= 29) startForeground(
+                    LevyraNotificationProvider.NOTIFICATION_ID, notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+                else startForeground(
+                    LevyraNotificationProvider.NOTIFICATION_ID, notification)
+                foreground = true
+            } else {
+                if (foreground) {
+                    if (Build.VERSION.SDK_INT >= 24)
+                        stopForeground(STOP_FOREGROUND_DETACH)
+                    else @Suppress("DEPRECATION") stopForeground(false)
+                    foreground = false
+                }
+                getSystemService(NotificationManager::class.java)
+                    .notify(LevyraNotificationProvider.NOTIFICATION_ID, notification)
+            }
+        } catch (e: Exception) { /* notificacao nunca derruba a musica */ }
+    }
+
+    companion object {
+        const val ACTION_TOGGLE = "com.dimension.levyra.mobile.TOGGLE"
+        const val ACTION_NEXT = "com.dimension.levyra.mobile.NEXT"
+        const val ACTION_PREV = "com.dimension.levyra.mobile.PREV"
     }
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
     override fun onTaskRemoved(rootIntent: Intent?) {
@@ -174,6 +262,7 @@ class PlaybackService : MediaSessionService() {
             PlayerController.queue.isEmpty()) stopSelf()
     }
     override fun onDestroy() {
+        try { exoPlayer?.removeListener(playerListener) } catch (e: Exception) {}
         PlayerController.saveState()
         session?.release(); PlayerController.releasePlayer()
         session = null
@@ -508,9 +597,9 @@ object PlayerController {
     fun prev() {
         retries = 0
         val p = player ?: return
-        if (p.currentPosition > 4000) { p.seekTo(0); return }
+        if (p.currentPosition > 4000) { p.seekTo(0L); return }
         if (index > 0) { index--; savedPosition = 0; savedDuration = 0; startCurrent() }
-        else { p.seekTo(0); savedPosition = 0; saveState() }
+        else { p.seekTo(0L); savedPosition = 0; saveState() }
     }
     fun jumpTo(i: Int) {
         retries = 0; savedPosition = 0; savedDuration = 0

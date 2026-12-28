@@ -6,7 +6,9 @@ import android.media.ToneGenerator
 import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -29,6 +31,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -282,6 +285,7 @@ fun AdOverlay(store: Store, say: (String) -> Unit) {
                                         androidx.compose.animation.core.RepeatMode.Reverse),
                                     label = "ad-scale")
                                 Box(Modifier.size(84.dp)
+                                    .graphicsLayer(scaleX = s, scaleY = s)
                                     .clip(CircleShape)
                                     .background(Color.White.copy(alpha = 0.22f)),
                                     contentAlignment = Alignment.Center) {

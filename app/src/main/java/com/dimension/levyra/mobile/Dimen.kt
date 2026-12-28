@@ -10,6 +10,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -57,6 +58,8 @@ data class DimenEntry(val id: String, val delta: Int, val reason: String,
 object Dimen {
     var balanceTick by mutableStateOf(0)
         private set
+
+    fun bumpBalance() { balanceTick++ }
 
     fun ledger(store: Store): List<DimenEntry> {
         val raw = store.profileString("dimenLedger")
@@ -382,6 +385,6 @@ fun Dimen.transfer(store: Store, toProfileId: String, amount: Int): Boolean {
         amount, "Transferencia recebida", "levyra",
         System.currentTimeMillis()).toJson())
     store.putProfileString("dimenLedger", arr.toString(), toProfileId)
-    balanceTick++
+    bumpBalance()
     return true
 }
