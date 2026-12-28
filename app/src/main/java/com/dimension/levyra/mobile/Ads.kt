@@ -41,7 +41,6 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -265,7 +264,7 @@ fun AdOverlay(store: Store, say: (String) -> Unit) {
                             DisposableEffect(ad.id) {
                                 onDispose { videoPlayer.release() } }
                             AndroidView(factory = { c ->
-                                PlayerView(c).apply {
+                                texturePlayerView(c).apply {
                                     player = videoPlayer; useController = false
                                     resizeMode = androidx.media3.ui.AspectRatioFrameLayout
                                         .RESIZE_MODE_ZOOM

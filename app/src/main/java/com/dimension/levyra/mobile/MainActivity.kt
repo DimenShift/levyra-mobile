@@ -2789,6 +2789,13 @@ fun CanvasArt(song: Song, playing: Boolean, dimmed: Boolean,
     }
 }
 
+// PlayerView com TextureView (surface_type no XML; setSurfaceType e
+// privado no media3). TextureView nao fura por cima do Compose, entao
+// capa e controles ficam na frente do canvas/video.
+fun texturePlayerView(c: android.content.Context): PlayerView =
+    android.view.LayoutInflater.from(c)
+        .inflate(R.layout.player_texture, null) as PlayerView
+
 // Canvas de verdade: video curto mudo em loop atras dos controles.
 @Composable
 fun CanvasVideo(url: String, playing: Boolean, dimmed: Boolean,
@@ -2807,12 +2814,11 @@ fun CanvasVideo(url: String, playing: Boolean, dimmed: Boolean,
     LaunchedEffect(playing) { player.playWhenReady = playing }
     Box(Modifier.fillMaxSize()) {
         AndroidView(factory = { c ->
-            PlayerView(c).apply {
+            texturePlayerView(c).apply {
                 this.player = player
                 useController = false
-                // TextureView: SurfaceView desenhava por cima da capa
-                // do player e a foto da musica sumia com canvas
-                setSurfaceType(PlayerView.SURFACE_TYPE_TEXTURE_VIEW)
+                // TextureView (XML): SurfaceView desenhava por cima da
+                // capa do player e a foto da musica sumia com canvas
                 resizeMode = androidx.media3.ui.AspectRatioFrameLayout
                     .RESIZE_MODE_ZOOM
                 setShutterBackgroundColor(android.graphics.Color.TRANSPARENT)
@@ -3804,11 +3810,10 @@ fun VideoScreen(store: Store, song: Song, onClose: () -> Unit, say: (String) -> 
             val w = if (maxW / aspect <= maxH) maxW else maxH * aspect
             val h = w / aspect
             AndroidView(factory = { c ->
-                PlayerView(c).apply {
+                texturePlayerView(c).apply {
                     this.player = player
                     useController = true
-                    // TextureView pra nao desenhar por cima dos controles
-                    setSurfaceType(PlayerView.SURFACE_TYPE_TEXTURE_VIEW)
+                    // TextureView (XML) pra nao desenhar por cima dos controles
                     // sem o spinner proprio: um carregamento so (o nosso)
                     setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
                     resizeMode =
